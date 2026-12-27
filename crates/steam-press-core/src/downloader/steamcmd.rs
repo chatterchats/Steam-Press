@@ -543,6 +543,7 @@ mod tests {
             Credentials {
                 username: "alice".into(),
                 password: Some("pw".into()),
+                qr_session: false,
             },
             "/tmp/dl",
         );
@@ -559,6 +560,7 @@ mod tests {
             Credentials {
                 username: "alice".into(),
                 password: None,
+                qr_session: false,
             },
             "/tmp/dl",
         );
@@ -587,6 +589,7 @@ mod tests {
             Credentials {
                 username: "alice".into(),
                 password: Some("pw".into()),
+                qr_session: false,
             },
             "/tmp/dl",
         );
@@ -601,6 +604,7 @@ mod tests {
             Credentials {
                 username: "alice".into(),
                 password: None,
+                qr_session: false,
             },
             "/tmp/dl",
         );
@@ -650,6 +654,7 @@ mod tests {
             Credentials {
                 username: "alice".into(),
                 password: Some("pw".into()),
+                qr_session: false,
             },
             &dir,
         );
@@ -694,6 +699,7 @@ mod tests {
                 Credentials {
                     username: "alice".into(),
                     password: Some("pw".into()),
+                    qr_session: false,
                 },
                 &dir,
             );
@@ -731,6 +737,7 @@ mod tests {
             Credentials {
                 username: "alice".into(),
                 password: Some("pw".into()),
+                qr_session: false,
             },
             &dir,
         );
@@ -771,6 +778,7 @@ mod tests {
             Credentials {
                 username: "alice".into(),
                 password: Some("pw".into()),
+                qr_session: false,
             },
             &dir,
         );

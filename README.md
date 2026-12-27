@@ -7,8 +7,8 @@ generates cs.rin.ru release notes. It is a Rust reimplementation of the workflow
 by [SuperSteamPacker](https://github.com/Masquerade64/SuperSteamPacker), with the reliability
 ideas of [OmniPacker](https://github.com/elgreams/OmniPacker).
 
-Linux is the primary target. CI also checks and packages Windows and macOS builds; the GUI
-updater installs automatically on Linux and macOS and points Windows users at the archive.
+Linux is the primary target. CI also checks and packages Windows and macOS builds. The
+GUI updater of the original project is turned off in this fork.
 
 ## Features
 
@@ -42,7 +42,7 @@ updater installs automatically on Linux and macOS and points Windows users at th
 - Encrypted local credential vault (AES-256-GCM).
 - GUI queues and the finished-job history are saved automatically and restored at the next
   launch.
-- Automatic GUI updates from the main `v*` releases, with SHA-256 verification and restart.
+- Sign-in with a QR code from the Steam mobile app, without storing a password.
 
 ## Architecture
 
@@ -87,10 +87,7 @@ git tag -a v1.0.5 -m "Steam Press 1.0.5"
 git push origin v1.0.5
 ```
 
-The GUI checks the main `v*` releases on startup and from **Settings > Updates**. It downloads
-the GUI archive for its platform, verifies its SHA-256 checksum, replaces the running
-executable and restarts. Automatic installation is available on Linux and macOS; on Windows
-the app reports the download URL to use manually. The `CI` workflow runs formatting, Clippy and
+The `CI` workflow runs formatting, Clippy and
 the test suite on Linux, and workspace checks on macOS and Windows.
 
 ## Quick start (CLI)
@@ -98,6 +95,9 @@ the test suite on Linux, and workspace checks on macOS and Windows.
 ```bash
 # Save Steam credentials (encrypted locally), or use --anonymous later.
 steam-press login
+
+# Or scan a QR code with the Steam mobile app; downloads then use DepotDownloader.
+steam-press login --qr
 
 # Find a game by name (add --json for scripts).
 steam-press search "half-life"
@@ -150,8 +150,7 @@ search and synchronization) and **Settings** (engine, compressor, paths, credent
 theme). Games can be found by name in the Steam store, and every action uses a Lucide icon.
 Downloads run in a worker thread; the activity panel streams the live log and the active queue
 can be cancelled. Both queues and the history are saved automatically and restored on launch;
-history entries can open their output folder or be queued again. The GUI also checks for
-updates automatically and can install them from the Settings page.
+history entries can open their output folder or be queued again.
 
 ## Configuration
 
@@ -215,9 +214,7 @@ The test suite is offline: Steam responses come from fixtures and no account is 
   were opened, both themes were switched, a job was added to the queue and restored after a
   restart. It has not been run under Wayland, Windows or macOS, and a complete real download
   has not yet been started from the GUI.
-- Windows and macOS are compiled by CI but were not run locally; automatic updates install on
-  Linux and macOS, while Windows users get the archive URL to install manually.
-- Automatic updates require write access to the directory containing the GUI executable.
+- Windows and macOS are compiled by CI but were not run locally.
 - Update archives contain a `deleted_files.txt` manifest, but the CLI does not delete the
   old files itself; the consumer must apply the manifest after extraction.
 - Release assets are checksummed but not cryptographically signed yet.

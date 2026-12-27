@@ -7,7 +7,11 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-const OWNER: &str = "Matheotaku4";
+/// Off in this fork: a release of the original project would replace it and
+/// remove its changes. Turn it on once `OWNER` publishes its own releases.
+pub const ENABLED: bool = false;
+
+const OWNER: &str = "chatterchats";
 const REPO: &str = "Steam-Press";
 const USER_AGENT: &str = "SteamPress-GUI-Updater";
 
@@ -285,9 +289,9 @@ mod tests {
     use super::*;
 
     const ATOM: &str = r#"<feed>
-        <entry><link href="https://github.com/Matheotaku4/Steam-Press/releases/tag/gui-v0.4.0"/></entry>
-        <entry><link href="https://github.com/Matheotaku4/Steam-Press/releases/tag/v0.5.0"/></entry>
-        <entry><link href="https://github.com/Matheotaku4/Steam-Press/releases/tag/cli-v0.9.0"/></entry>
+        <entry><link href="https://github.com/chatterchats/Steam-Press/releases/tag/gui-v0.4.0"/></entry>
+        <entry><link href="https://github.com/chatterchats/Steam-Press/releases/tag/v0.5.0"/></entry>
+        <entry><link href="https://github.com/chatterchats/Steam-Press/releases/tag/cli-v0.9.0"/></entry>
     </feed>"#;
 
     #[test]
