@@ -2948,6 +2948,7 @@ dependencies = [
 name = "steam-press-gui"
 version = "1.0.5"
 dependencies = [
+ "chrono",
  "eframe",
  "flate2",
  "reqwest",

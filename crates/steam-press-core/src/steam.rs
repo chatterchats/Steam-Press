@@ -2,8 +2,10 @@
 
 use crate::platform::Platform;
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -80,7 +82,7 @@ const APP_INFO_LIFETIME: Duration = Duration::from_secs(60);
 
 static APP_INFO: Mutex<Option<HashMap<String, (Instant, String)>>> = Mutex::new(None);
 
-fn app_info_text(appid: &str) -> Result<String, String> {
+fn app_info_text(appid: &str) -> Result<String, StateError> {
     if let Ok(mut cache) = APP_INFO.lock() {
         let cache = cache.get_or_insert_default();
         cache.retain(|_, (fetched, _)| fetched.elapsed() < APP_INFO_LIFETIME);
@@ -98,32 +100,39 @@ fn app_info_text(appid: &str) -> Result<String, String> {
     Ok(text)
 }
 
-fn get_text(url: &str) -> Result<String, String> {
-    let client = client()?;
+fn get_text(url: &str) -> Result<String, StateError> {
+    let client = client().map_err(StateError::Unreachable)?;
     let mut delays = RETRY_DELAYS.iter();
     let response = loop {
         let response = client
             .get(url)
             .header(reqwest::header::USER_AGENT, USER_AGENT)
             .send()
-            .map_err(|error| format!("Steam request failed: {error}"))?;
+            .map_err(|error| StateError::Unreachable(format!("Steam request failed: {error}")))?;
         if response.status() != reqwest::StatusCode::TOO_MANY_REQUESTS {
             break response;
         }
         let Some(delay) = delays.next() else {
-            return Err(
+            return Err(StateError::Unreachable(
                 "the Steam metadata service is limiting requests; wait a minute and try again"
                     .to_string(),
-            );
+            ));
         };
         std::thread::sleep(Duration::from_secs(*delay));
     };
     if !response.status().is_success() {
-        return Err(format!("Steam returned HTTP {}", response.status()));
+        let status = response.status();
+        let message = format!("Steam returned HTTP {status}");
+        // A client error is about this app; the others may be fine.
+        return Err(if status.is_client_error() {
+            StateError::Invalid(message)
+        } else {
+            StateError::Unreachable(message)
+        });
     }
     response
         .text()
-        .map_err(|error| format!("unreadable Steam response: {error}"))
+        .map_err(|error| StateError::Unreachable(format!("unreadable Steam response: {error}")))
 }
 
 fn number_or_string(value: &Value) -> Option<String> {
@@ -150,18 +159,99 @@ fn app_object(appid: &str, json: &str) -> Result<Value, String> {
         .ok_or_else(|| format!("no appinfo data for {appid}"))
 }
 
+/// Splits an `oslist` value.
+fn systems(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .split(',')
+        .map(|system| system.trim().to_ascii_lowercase())
+        .filter(|system| !system.is_empty())
+        .collect()
+}
+
+/// Steamworks redistributables belong to app 228980, whichever game brings them.
+pub const REDIST_APPID: &str = "228980";
+
+pub fn is_redistributable(depot_id: &str) -> bool {
+    depot_id
+        .parse()
+        .is_ok_and(|id: u64| (228_980..=229_099).contains(&id))
+}
+
+/// What a branch currently contains.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchState {
+    pub build_id: String,
+    pub depots: BTreeMap<String, DepotState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DepotState {
+    /// Empty for a depot shared by another app.
+    pub manifest_id: String,
+    /// Empty when the depot is for every system.
+    pub systems: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StateError {
+    /// The service did not answer, so other requests would fail too.
+    Unreachable(String),
+    Invalid(String),
+}
+
+impl From<StateError> for String {
+    fn from(error: StateError) -> Self {
+        error.to_string()
+    }
+}
+
+impl fmt::Display for StateError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (Self::Unreachable(message) | Self::Invalid(message)) = self;
+        formatter.write_str(message)
+    }
+}
+
+pub fn parse_branch_state(appid: &str, branch: &str, json: &str) -> Result<BranchState, String> {
+    let app = app_object(appid, json)?;
+    let build_id = app
+        .get("depots")
+        .and_then(|depots| depots.get("branches")?.get(branch)?.get("buildid"))
+        .and_then(number_or_string)
+        .filter(|build| !build.is_empty())
+        .ok_or_else(|| format!("the branch {branch} no longer exists"))?;
+    let depots = app
+        .get("depots")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(depot_id, _)| depot_id.parse::<u64>().is_ok())
+        .map(|(depot_id, depot)| {
+            let state = DepotState {
+                manifest_id: depot
+                    .get("manifests")
+                    .and_then(|manifests| manifests.get(branch).or_else(|| manifests.get("public")))
+                    .and_then(|manifest| manifest.get("gid"))
+                    .and_then(number_or_string)
+                    .unwrap_or_default(),
+                systems: systems(depot.pointer("/config/oslist")),
+            };
+            (depot_id.clone(), state)
+        })
+        .collect();
+    Ok(BranchState { build_id, depots })
+}
+
+pub fn fetch_branch_state(appid: &str, branch: &str) -> Result<BranchState, StateError> {
+    let text = app_info_text(appid)?;
+    parse_branch_state(appid, branch, &text).map_err(StateError::Invalid)
+}
+
 /// One build per operating system the app supports: 64-bit when there is one.
 pub fn parse_platforms(appid: &str, json: &str) -> Result<Vec<Platform>, String> {
     let app = app_object(appid, json)?;
-    let systems = |value: Option<&Value>| -> Vec<String> {
-        value
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .split(',')
-            .map(|system| system.trim().to_ascii_lowercase())
-            .filter(|system| !system.is_empty())
-            .collect()
-    };
     // (systems, architecture) of the depots that depend on them.
     let depots: Vec<(Vec<String>, String)> = app
         .get("depots")
@@ -491,6 +581,23 @@ mod tests {
             [Platform::Linux64]
         );
         assert!(platforms("", "").is_err());
+    }
+
+    #[test]
+    fn reads_the_current_state_of_a_branch() {
+        let json = r#"{"status":"success","data":{"10":{"depots":{
+            "11":{"config":{"oslist":"windows"},"manifests":{"public":{"gid":"1"},"beta":{"gid":"2"}}},
+            "12":{"manifests":{"public":{"gid":"3"}}},
+            "228989":{"depotfromapp":"228980"},
+            "branches":{"public":{"buildid":"5"},"beta":{"buildid":6}}}}}}"#;
+        let state = parse_branch_state("10", "beta", json).unwrap();
+        assert_eq!(state.build_id, "6");
+        assert_eq!(state.depots["11"].manifest_id, "2");
+        assert_eq!(state.depots["11"].systems, ["windows"]);
+        assert_eq!(state.depots["12"].manifest_id, "3");
+        assert!(state.depots["228989"].manifest_id.is_empty());
+        assert!(is_redistributable("228989") && !is_redistributable("11"));
+        assert!(parse_branch_state("10", "gone", json).is_err());
     }
 
     #[test]
