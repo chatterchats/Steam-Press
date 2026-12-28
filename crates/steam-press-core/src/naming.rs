@@ -36,8 +36,34 @@ pub fn sanitize_install_dir(name: &str) -> String {
     sanitize(name, false)
 }
 
+/// Folder name under `steamapps/common`. Steam looks for exactly the name it
+/// published, so it is only altered when it is not a plain folder name.
+pub fn install_dir(name: &str) -> String {
+    let name = name.trim();
+    let plain = !matches!(name, "" | "." | "..")
+        && !name
+            .chars()
+            .any(|c| c.is_control() || "/\\:*?\"<>|".contains(c));
+    if plain {
+        name.to_string()
+    } else {
+        sanitize_install_dir(name)
+    }
+}
+
 /// `<Game>.Build.<build>.<OS>.<branch>`, exactly like SuperSteamPacker.
 pub fn output_stem(game_name: &str, build_id: &str, platform: Platform, branch: &str) -> String {
+    let (game, branch) = stem_parts(game_name, build_id, branch);
+    format!("{game}.{}.{branch}", platform.os_tag())
+}
+
+/// Name shared by the archives of one build for every system.
+pub fn release_stem(game_name: &str, build_id: &str, branch: &str) -> String {
+    let (game, branch) = stem_parts(game_name, build_id, branch);
+    format!("{game}.{branch}")
+}
+
+fn stem_parts(game_name: &str, build_id: &str, branch: &str) -> (String, String) {
     let build = if build_id.trim().is_empty() {
         "Unknown"
     } else {
@@ -48,12 +74,9 @@ pub fn output_stem(game_name: &str, build_id: &str, platform: Platform, branch: 
     } else {
         branch.trim()
     };
-    format!(
-        "{}.Build.{}.{}.{}",
-        sanitize_game_name(game_name),
-        build,
-        platform.os_tag(),
-        branch
+    (
+        format!("{}.Build.{build}", sanitize_game_name(game_name)),
+        branch.to_string(),
     )
 }
 
@@ -79,6 +102,8 @@ mod tests {
         assert_eq!(sanitize_install_dir("The Crust"), "The Crust");
         assert_eq!(sanitize_install_dir("Assassin's Creed"), "Assassins Creed");
         assert_eq!(sanitize_install_dir("Game/Name\\Test"), "GameNameTest");
+        assert_eq!(install_dir("Assassin's Creed"), "Assassin's Creed");
+        assert_eq!(install_dir("../Game"), sanitize_install_dir("../Game"));
     }
 
     #[test]

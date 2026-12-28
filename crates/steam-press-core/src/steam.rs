@@ -1,8 +1,11 @@
 //! Steam app metadata from `api.steamcmd.net` and the public store API.
 
+use crate::platform::Platform;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 const INFO_URL: &str = "https://api.steamcmd.net/v1/info";
 const STORE_URL: &str = "https://store.steampowered.com/api/appdetails";
@@ -68,12 +71,53 @@ pub fn check_network() -> Result<(), String> {
     }
 }
 
+/// Waits before each new attempt when the service limits requests.
+const RETRY_DELAYS: [u64; 3] = [3, 8, 20];
+
+/// Packing every system of a game reads the same metadata several times in a
+/// row. Short enough for a new build to be noticed.
+const APP_INFO_LIFETIME: Duration = Duration::from_secs(60);
+
+static APP_INFO: Mutex<Option<HashMap<String, (Instant, String)>>> = Mutex::new(None);
+
+fn app_info_text(appid: &str) -> Result<String, String> {
+    if let Ok(mut cache) = APP_INFO.lock() {
+        let cache = cache.get_or_insert_default();
+        cache.retain(|_, (fetched, _)| fetched.elapsed() < APP_INFO_LIFETIME);
+        if let Some((_, text)) = cache.get(appid) {
+            return Ok(text.clone());
+        }
+    }
+    let text = get_text(&format!("{INFO_URL}/{appid}"))?;
+    if let Ok(mut cache) = APP_INFO.lock() {
+        let entry = (Instant::now(), text.clone());
+        cache
+            .get_or_insert_default()
+            .insert(appid.to_string(), entry);
+    }
+    Ok(text)
+}
+
 fn get_text(url: &str) -> Result<String, String> {
-    let response = client()?
-        .get(url)
-        .header(reqwest::header::USER_AGENT, USER_AGENT)
-        .send()
-        .map_err(|error| format!("Steam request failed: {error}"))?;
+    let client = client()?;
+    let mut delays = RETRY_DELAYS.iter();
+    let response = loop {
+        let response = client
+            .get(url)
+            .header(reqwest::header::USER_AGENT, USER_AGENT)
+            .send()
+            .map_err(|error| format!("Steam request failed: {error}"))?;
+        if response.status() != reqwest::StatusCode::TOO_MANY_REQUESTS {
+            break response;
+        }
+        let Some(delay) = delays.next() else {
+            return Err(
+                "the Steam metadata service is limiting requests; wait a minute and try again"
+                    .to_string(),
+            );
+        };
+        std::thread::sleep(Duration::from_secs(*delay));
+    };
     if !response.status().is_success() {
         return Err(format!("Steam returned HTTP {}", response.status()));
     }
@@ -90,8 +134,8 @@ fn number_or_string(value: &Value) -> Option<String> {
     }
 }
 
-pub fn parse_app_info(appid: &str, branch: &str, json: &str) -> Result<AppInfo, String> {
-    let root: Value =
+fn app_object(appid: &str, json: &str) -> Result<Value, String> {
+    let mut root: Value =
         serde_json::from_str(json).map_err(|error| format!("invalid appinfo JSON: {error}"))?;
 
     if let Some(status) = root.get("status").and_then(Value::as_str) {
@@ -100,10 +144,75 @@ pub fn parse_app_info(appid: &str, branch: &str, json: &str) -> Result<AppInfo, 
         }
     }
 
-    let app = root
-        .get("data")
-        .and_then(|data| data.get(appid))
-        .ok_or_else(|| format!("no appinfo data for {appid}"))?;
+    root.get_mut("data")
+        .and_then(|data| data.get_mut(appid))
+        .map(Value::take)
+        .ok_or_else(|| format!("no appinfo data for {appid}"))
+}
+
+/// One build per operating system the app supports: 64-bit when there is one.
+pub fn parse_platforms(appid: &str, json: &str) -> Result<Vec<Platform>, String> {
+    let app = app_object(appid, json)?;
+    let systems = |value: Option<&Value>| -> Vec<String> {
+        value
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .split(',')
+            .map(|system| system.trim().to_ascii_lowercase())
+            .filter(|system| !system.is_empty())
+            .collect()
+    };
+    // (systems, architecture) of the depots that depend on them.
+    let depots: Vec<(Vec<String>, String)> = app
+        .get("depots")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(depot_id, _)| depot_id.parse::<u64>().is_ok())
+        .filter_map(|(_, depot)| {
+            let config = depot.get("config")?;
+            let arch = config.get("osarch").and_then(number_or_string);
+            Some((systems(config.get("oslist")), arch.unwrap_or_default()))
+        })
+        .collect();
+
+    let mut supported = systems(app.pointer("/common/oslist"));
+    if supported.is_empty() {
+        // Tools and servers often only describe their depots.
+        supported = depots.iter().flat_map(|depot| depot.0.clone()).collect();
+    }
+    let mut platforms = Vec::new();
+    for (system, wide, narrow) in [
+        ("windows", Platform::Win64, Platform::Win32),
+        ("linux", Platform::Linux64, Platform::Linux32),
+        ("macos", Platform::Mac, Platform::Mac),
+    ] {
+        if !supported.iter().any(|name| name == system) {
+            continue;
+        }
+        let mut arches = depots
+            .iter()
+            .filter(|(systems, _)| systems.iter().any(|name| name == system))
+            .map(|(_, arch)| arch.as_str())
+            .peekable();
+        let only_narrow = arches.peek().is_some() && arches.all(|arch| arch == "32");
+        platforms.push(if only_narrow { narrow } else { wide });
+    }
+    if platforms.is_empty() {
+        return Err(format!(
+            "Steam does not say which systems {appid} supports; choose one"
+        ));
+    }
+    Ok(platforms)
+}
+
+pub fn fetch_platforms(appid: &str) -> Result<Vec<Platform>, String> {
+    let appid = appid.trim();
+    parse_platforms(appid, &app_info_text(appid)?)
+}
+
+pub fn parse_app_info(appid: &str, branch: &str, json: &str) -> Result<AppInfo, String> {
+    let app = app_object(appid, json)?;
 
     let name = app
         .pointer("/common/name")
@@ -237,8 +346,7 @@ pub fn parse_app_info(appid: &str, branch: &str, json: &str) -> Result<AppInfo, 
 }
 
 pub fn fetch_app_info(appid: &str, branch: &str) -> Result<AppInfo, String> {
-    let url = format!("{INFO_URL}/{appid}");
-    let body = get_text(&url)?;
+    let body = app_info_text(appid)?;
     parse_app_info(appid, branch, &body)
 }
 
@@ -355,6 +463,34 @@ mod tests {
         assert_eq!(info.depots[1].depot_id, "2379781");
         assert_eq!(info.depots[1].manifest_id, "4851806656204679952");
         assert!(info.build_time.is_some());
+    }
+
+    #[test]
+    fn lists_one_build_per_supported_system() {
+        let platforms = |common: &str, depots: &str| {
+            parse_platforms(
+                "10",
+                &format!(
+                    r#"{{"status":"success","data":{{"10":{{"common":{{"oslist":"{common}"}},"depots":{{{depots}}}}}}}}}"#
+                ),
+            )
+        };
+        let mixed = r#""11":{"config":{"oslist":"windows","osarch":"64"}},
+            "12":{"config":{"oslist":"windows","osarch":"32"}},
+            "13":{"config":{"oslist":"linux","osarch":"32"}},
+            "14":{"config":{"oslist":"macos"}},
+            "15":{"config":{"language":"french"}},
+            "branches":{"public":{}}"#;
+        assert_eq!(
+            platforms("windows,macos,linux", mixed).unwrap(),
+            [Platform::Win64, Platform::Linux32, Platform::Mac]
+        );
+        assert_eq!(platforms("windows", "").unwrap(), [Platform::Win64]);
+        assert_eq!(
+            platforms("", r#""11":{"config":{"oslist":"linux"}}"#).unwrap(),
+            [Platform::Linux64]
+        );
+        assert!(platforms("", "").is_err());
     }
 
     #[test]

@@ -187,6 +187,8 @@ fn import_json(outcome: &ImportOutcome) -> serde_json::Value {
         "output": outcome.output.as_ref().map(|path| path.display().to_string()),
         "manifest": outcome.manifest.as_ref().map(|path| path.display().to_string()),
         "copiedBytes": outcome.copied_bytes,
+        "verifiedFiles": outcome.verified_files,
+        "skippedFiles": outcome.skipped_files,
         "durationMs": outcome.duration.as_millis(),
     })
 }
@@ -360,6 +362,9 @@ fn login(cli: &Cli, args: &LoginArgs) -> Result<ExitCode, String> {
     let (paths, mut settings) = support::load_settings(cli)?;
     settings.ensure_key();
     settings.save(&paths).map_err(|error| error.to_string())?;
+    if args.qr {
+        return login_with_qr(cli, &paths, &settings);
+    }
 
     let username = match &args.username {
         Some(username) => username.clone(),
@@ -390,12 +395,38 @@ fn login(cli: &Cli, args: &LoginArgs) -> Result<ExitCode, String> {
         return Err("empty password".to_string());
     }
 
-    support::save_credentials(&paths, &settings, &username, Some(&password))?;
+    support::save_credentials(&paths, &settings, &username, Some(&password), false)?;
     if cli.json {
         print_json(serde_json::json!({"ok": true, "username": username}))?;
     } else {
         println!("Credentials saved for {username}.");
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn login_with_qr(
+    cli: &Cli,
+    paths: &config::Paths,
+    settings: &config::Settings,
+) -> Result<ExitCode, String> {
+    if cli.json {
+        return Err("--qr shows a code to scan and cannot be used with --json".to_string());
+    }
+    println!("Connecting to Steam...");
+    let username = downloader::qr_login::sign_in(
+        settings,
+        paths,
+        &steam_press_core::events::CancellationToken::new(),
+        |code| {
+            println!(
+                "\n{}\nScan this code with the Steam mobile app (Steam Guard tab).",
+                code.to_ansi()
+            );
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    support::save_credentials(paths, settings, &username, None, true)?;
+    println!("Signed in as {username}. Downloads will use DepotDownloader.");
     Ok(ExitCode::SUCCESS)
 }
 
@@ -525,20 +556,26 @@ fn queue(cli: &Cli, action: &QueueAction) -> Result<ExitCode, String> {
         } => {
             let path = game_queue_file(cli, file);
             let mut load = load_game_queue(&path)?;
-            let job = GameJob::new(Platform::from(*os), appid.clone())
-                .with_branch(branch.clone(), branch_password.clone().unwrap_or_default());
-            job.validate()?;
-            if load.jobs.contains(&job) {
+            let count = load.jobs.len();
+            for platform in os.platforms(appid)? {
+                let job = GameJob::new(platform, appid.clone())
+                    .with_branch(branch.clone(), branch_password.clone().unwrap_or_default());
+                job.validate()?;
+                if !load.jobs.contains(&job) {
+                    load.jobs.push(job);
+                }
+            }
+            let added = load.jobs.len() - count;
+            if added == 0 {
                 return Err("this job is already queued".to_string());
             }
-            load.jobs.push(job);
             save_game_queue(&path, &load.jobs)?;
             if cli.json {
                 print_json(
                     serde_json::json!({"ok": true, "file": path.display().to_string(), "count": load.jobs.len()}),
                 )?;
             } else {
-                println!("Job added ({}).", path.display());
+                println!("{added} job(s) added ({}).", path.display());
             }
         }
         QueueAction::Remove { index, file } => {
@@ -656,12 +693,12 @@ fn pack(cli: &Cli, args: &PackArgs) -> Result<ExitCode, String> {
         jobs.extend(load_game_queue(file)?.jobs);
     }
     if let Some(appid) = &args.appid {
-        jobs.push(
-            GameJob::new(Platform::from(args.os), appid.clone()).with_branch(
+        for platform in args.os.platforms(appid)? {
+            jobs.push(GameJob::new(platform, appid.clone()).with_branch(
                 args.branch.clone(),
                 args.branch_password.clone().unwrap_or_default(),
-            ),
-        );
+            ));
+        }
     }
     if jobs.is_empty() {
         return Err("no jobs: provide --appid or --queue".to_string());
@@ -670,7 +707,7 @@ fn pack(cli: &Cli, args: &PackArgs) -> Result<ExitCode, String> {
     let options = PackOptions {
         settings,
         paths,
-        downloader_kind: args.downloader.map(Into::into).unwrap_or_default(),
+        downloader_kind: credentials.engine(args.downloader.map(Into::into))?,
         dry_run: args.dry_run,
         fresh: args.fresh,
         credentials,
@@ -730,6 +767,22 @@ fn pack(cli: &Cli, args: &PackArgs) -> Result<ExitCode, String> {
 
     if cli.json {
         print_json(pack_json(&outcomes))?;
+    } else if jobs.len() > 1 {
+        println!(
+            "\n{} of {} jobs succeeded:",
+            jobs.len() - failed,
+            jobs.len()
+        );
+        for (job, outcome) in jobs.iter().zip(&outcomes) {
+            let status = match outcome.status {
+                PackStatus::Completed if args.dry_run => "ready (dry run)",
+                PackStatus::Completed => "completed",
+                PackStatus::Skipped => "already packed",
+                PackStatus::Failed(_) => "FAILED",
+                PackStatus::Cancelled => "cancelled",
+            };
+            println!("  {} {}: {status}", job.appid, job.platform.label());
+        }
     }
 
     Ok(if failed > 0 {
@@ -757,10 +810,10 @@ fn import(cli: &Cli, args: &ImportArgs) -> Result<ExitCode, String> {
         source: args.path.clone(),
         appid: args.appid.clone(),
         branch: args.branch.clone(),
-        platform: Platform::from(args.os),
+        platform: args.os.map(Platform::from),
         name: args.name.clone(),
-        install_dir: args.install_dir.clone(),
         fresh: args.fresh,
+        depotcaches: args.depotcache.clone(),
         depot_names: support::depot_names(&support::paths(cli)),
     };
     let outcome = import::import_local(&options, sink).map_err(|error| error.to_string())?;
@@ -959,7 +1012,7 @@ fn workshop(cli: &Cli, action: &WorkshopAction) -> Result<ExitCode, String> {
             let options = PackOptions {
                 settings,
                 paths,
-                downloader_kind: downloader.map(Into::into).unwrap_or_default(),
+                downloader_kind: credentials.engine(downloader.map(Into::into))?,
                 dry_run: false,
                 fresh: false,
                 credentials,
@@ -1355,6 +1408,8 @@ mod tests {
                 "/out/Balatro.7z/steamapps/appmanifest_2379780.acf",
             )),
             copied_bytes: 4096,
+            verified_files: 12,
+            skipped_files: 3,
             duration: std::time::Duration::from_millis(250),
         };
         assert_eq!(
@@ -1367,6 +1422,8 @@ mod tests {
                 "output": "/out/Balatro.7z",
                 "manifest": "/out/Balatro.7z/steamapps/appmanifest_2379780.acf",
                 "copiedBytes": 4096,
+                "verifiedFiles": 12,
+                "skippedFiles": 3,
                 "durationMs": 250
             })
         );

@@ -2,15 +2,18 @@
 
 pub mod depotdownloader;
 pub(crate) mod process;
+pub mod qr_login;
 pub mod steamcmd;
 
 use crate::config::Settings;
 use crate::events::EventSink;
+use crate::naming;
 use crate::platform::Platform;
 use crate::queue::{GameJob, WorkshopJob};
 use crate::steam::DepotEntry;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::fs;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +52,9 @@ impl DownloaderKind {
 pub struct Credentials {
     pub username: String,
     pub password: Option<String>,
+    /// The account signed in with a QR code. DepotDownloader holds the token,
+    /// so no other engine can use it.
+    pub qr_session: bool,
 }
 
 /// Trims a Steam Guard code and drops an empty value, so engines never send
@@ -65,11 +71,24 @@ impl Credentials {
         Self {
             username: "anonymous".to_string(),
             password: None,
+            qr_session: false,
         }
     }
 
     pub fn is_anonymous(&self) -> bool {
         self.username.trim().is_empty() || self.username.trim().eq_ignore_ascii_case("anonymous")
+    }
+
+    /// Engine to use with this account, given the user's choice if any.
+    pub fn engine(&self, requested: Option<DownloaderKind>) -> Result<DownloaderKind, String> {
+        match requested {
+            Some(DownloaderKind::SteamCmd) if self.qr_session => Err(
+                "SteamCMD cannot use a QR code sign-in: choose DepotDownloader, or save a password"
+                    .to_string(),
+            ),
+            None if self.qr_session => Ok(DownloaderKind::DepotDownloader),
+            _ => Ok(requested.unwrap_or_default()),
+        }
     }
 }
 
@@ -224,6 +243,47 @@ pub fn create(kind: DownloaderKind, settings: &Settings) -> Box<dyn Downloader> 
     }
 }
 
+/// SteamCMD and DepotDownloader both write the game at the root of the work
+/// directory. Moves it to `steamapps/common/<install_dir>`, like in a Steam
+/// library, and returns the `steamapps` directory.
+fn stage_into_library(request: &DownloadRequest) -> Result<PathBuf, DownloadError> {
+    let error = |error: std::io::Error| {
+        DownloadError::Failed(format!("staging downloaded content: {error}"))
+    };
+    let install_dir = request
+        .install_dir
+        .as_deref()
+        .map(naming::install_dir)
+        .unwrap_or_default();
+    if install_dir.is_empty() {
+        return Err(DownloadError::Failed(
+            "Steam does not give an install directory for this app".to_string(),
+        ));
+    }
+
+    let steamapps = request.work_dir.join("steamapps");
+    let game = steamapps.join("common").join(&install_dir);
+    fs::create_dir_all(&game).map_err(error)?;
+    for entry in fs::read_dir(&request.work_dir).map_err(error)? {
+        let entry = entry.map_err(error)?;
+        let name = entry.file_name();
+        if name == "steamapps"
+            || name == ".DepotDownloader"
+            || name.to_string_lossy().starts_with(".steam-press-")
+        {
+            continue;
+        }
+        let destination = game.join(&name);
+        if destination.is_dir() && !destination.is_symlink() {
+            fs::remove_dir_all(&destination).map_err(error)?;
+        } else if fs::symlink_metadata(&destination).is_ok() {
+            fs::remove_file(&destination).map_err(error)?;
+        }
+        fs::rename(entry.path(), &destination).map_err(error)?;
+    }
+    Ok(steamapps)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,11 +302,27 @@ mod tests {
     }
 
     #[test]
+    fn a_qr_session_needs_depotdownloader() {
+        let qr = Credentials {
+            username: "alice".into(),
+            password: None,
+            qr_session: true,
+        };
+        assert_eq!(qr.engine(None), Ok(DownloaderKind::DepotDownloader));
+        assert!(qr.engine(Some(DownloaderKind::SteamCmd)).is_err());
+        assert_eq!(
+            Credentials::anonymous().engine(None),
+            Ok(DownloaderKind::SteamCmd)
+        );
+    }
+
+    #[test]
     fn anonymous_detection_and_branch_password() {
         assert!(Credentials::anonymous().is_anonymous());
         assert!(!Credentials {
             username: "alice".into(),
-            password: None
+            password: None,
+            qr_session: false,
         }
         .is_anonymous());
 

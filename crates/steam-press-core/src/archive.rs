@@ -17,6 +17,8 @@ impl Compressor {
                 "a".to_string(),
                 "-mx9".to_string(),
                 "-sdel".to_string(),
+                // Store symbolic links as links instead of copying their target.
+                "-snl".to_string(),
                 format!("-p{password}"),
                 "-mhe=on".to_string(),
                 "-v5g".to_string(),
@@ -117,6 +119,14 @@ pub fn verify_archive(
     } else {
         format!("archive test failed: {detail}")
     })
+}
+
+/// Whether a build was already packed, by any compressor or as a plain folder.
+pub fn output_exists(directory: &Path, stem: &str) -> bool {
+    directory.join(stem).is_dir()
+        || [Compressor::SevenZip, Compressor::Rar]
+            .into_iter()
+            .any(|compressor| archive_exists(directory, stem, compressor))
 }
 
 /// Lists the archive files for a stem, including split volumes.

@@ -2,12 +2,12 @@
 
 use super::process::{run_streaming_with_input, CommandOutput};
 use super::{
-    DownloadError, DownloadReport, DownloadRequest, Downloader, DownloaderKind, ToolStatus,
-    WorkshopReport, WorkshopRequest,
+    stage_into_library, DownloadError, DownloadReport, DownloadRequest, Downloader, DownloaderKind,
+    ToolStatus, WorkshopReport, WorkshopRequest,
 };
 use crate::config::Settings;
 use crate::events::{CancellationToken, EventSink, PackEvent};
-use crate::{naming, tooling};
+use crate::{tooling, verify};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -29,7 +29,7 @@ impl DepotDownloader {
         Self::new(settings.depotdownloader_path.clone())
     }
 
-    fn locate(&self) -> Result<PathBuf, DownloadError> {
+    pub(super) fn locate(&self) -> Result<PathBuf, DownloadError> {
         tooling::find_executable(
             self.binary.as_deref(),
             &["DepotDownloader", "depotdownloader"],
@@ -73,6 +73,7 @@ impl Downloader for DepotDownloader {
         let binary = self.locate()?;
         fs::create_dir_all(&request.work_dir)
             .map_err(|error| DownloadError::Failed(format!("work directory: {error}")))?;
+        reset_depotcache(&request.work_dir)?;
 
         let args = build_args(request);
         sink.emit(PackEvent::Log(format!(
@@ -86,9 +87,12 @@ impl Downloader for DepotDownloader {
         let input = stdin_input(&request.credentials, request.steam_guard_code.as_deref())?;
         let output = run_streaming_with_input(command, &self.cancel, sink, input)?;
 
+        check_session(&request.credentials, &output)?;
         if output.code != 0 {
             return Err(classify_failure(output));
         }
+
+        check_availability(request, &output)?;
 
         let content_dir = stage_download(request)?;
         let manifest = content_dir.join(format!("appmanifest_{}.acf", request.appid));
@@ -121,17 +125,14 @@ impl Downloader for DepotDownloader {
             .arg(&request.workshop_id)
             .arg("-dir")
             .arg(&request.work_dir);
-        if !request.credentials.is_anonymous() {
-            command
-                .arg("-username")
-                .arg(request.credentials.username.trim());
-            if has_steam_guard_code(request.steam_guard_code.as_deref()) {
-                command.arg("-no-mobile");
-            }
-        }
+        command.args(login_args(
+            &request.credentials,
+            request.steam_guard_code.as_deref(),
+        ));
 
         let input = stdin_input(&request.credentials, request.steam_guard_code.as_deref())?;
         let output = run_streaming_with_input(command, &self.cancel, sink, input)?;
+        check_session(&request.credentials, &output)?;
         if output.code != 0 {
             return Err(classify_failure(output));
         }
@@ -150,56 +151,34 @@ impl Downloader for DepotDownloader {
     }
 }
 
-/// DepotDownloader writes the files at the root of `-dir`, unlike SteamCMD's
-/// `steamapps` layout. Move them into `steamapps/common/<installdir>` and drop
-/// the sidecar metadata so the normalizer can produce a Steam library.
+/// Moves the game into the library layout and keeps the depot manifests, which
+/// are needed to verify the files, in `depotcache` like Steam does.
 fn stage_download(request: &DownloadRequest) -> Result<PathBuf, DownloadError> {
-    let Some(raw_install_dir) = request.install_dir.as_deref() else {
-        return Ok(request.work_dir.clone());
+    let steamapps = stage_into_library(request)?;
+    let error = |error: std::io::Error| {
+        DownloadError::Failed(format!("reading DepotDownloader metadata: {error}"))
     };
-    let install_dir = naming::sanitize_install_dir(raw_install_dir);
-    if install_dir.is_empty() {
-        return Ok(request.work_dir.clone());
-    }
-
-    let steamapps = request.work_dir.join("steamapps");
-    let common = steamapps.join("common").join(&install_dir);
-    fs::create_dir_all(&common)
-        .map_err(|error| DownloadError::Failed(format!("content directory: {error}")))?;
-
-    let entries = fs::read_dir(&request.work_dir)
-        .map_err(|error| DownloadError::Failed(format!("content directory: {error}")))?;
-    for entry in entries {
-        let entry =
-            entry.map_err(|error| DownloadError::Failed(format!("content directory: {error}")))?;
-        let name = entry.file_name();
-        if name == "steamapps" || name == ".DepotDownloader" {
-            continue;
-        }
-        let destination = common.join(&name);
-        if destination.exists() {
-            if destination.is_dir() {
-                fs::remove_dir_all(&destination).map_err(|error| {
-                    DownloadError::Failed(format!("staging downloaded content: {error}"))
-                })?;
-            } else {
-                fs::remove_file(&destination).map_err(|error| {
-                    DownloadError::Failed(format!("staging downloaded content: {error}"))
-                })?;
-            }
-        }
-        fs::rename(entry.path(), &destination).map_err(|error| {
-            DownloadError::Failed(format!("staging downloaded content: {error}"))
-        })?;
-    }
-
     let metadata = request.work_dir.join(".DepotDownloader");
     if metadata.is_dir() {
-        fs::remove_dir_all(&metadata).map_err(|error| {
-            DownloadError::Failed(format!("removing DepotDownloader metadata: {error}"))
-        })?;
+        let depotcache = request.work_dir.join("depotcache");
+        fs::create_dir_all(&depotcache).map_err(error)?;
+        for (depot_id, manifest_id) in verify::manifests_in(&metadata).map_err(error)? {
+            let name = verify::manifest_file_name(&depot_id, &manifest_id);
+            fs::copy(metadata.join(&name), depotcache.join(&name)).map_err(error)?;
+        }
+        fs::remove_dir_all(&metadata).map_err(error)?;
     }
     Ok(steamapps)
+}
+
+/// Manifests left by an interrupted attempt must not describe the new download.
+fn reset_depotcache(work_dir: &std::path::Path) -> Result<(), DownloadError> {
+    match fs::remove_dir_all(work_dir.join("depotcache")) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(DownloadError::Failed(format!("old manifests: {error}")))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Builds sidecar arguments. The password never appears here: it would be
@@ -207,12 +186,20 @@ fn stage_download(request: &DownloadRequest) -> Result<PathBuf, DownloadError> {
 pub fn build_args(request: &DownloadRequest) -> Vec<String> {
     let mut args = vec!["-app".to_string(), request.appid.trim().to_string()];
 
-    for depot in &request.depots {
+    // DepotDownloader only reads the first occurrence of an option: several
+    // depots must follow a single `-depot`. It also wants one manifest per
+    // depot, or none at all.
+    if !request.depots.is_empty() {
         args.push("-depot".to_string());
-        args.push(depot.depot_id.clone());
-        if let Some(manifest) = &depot.manifest_id {
+        args.extend(request.depots.iter().map(|depot| depot.depot_id.clone()));
+        let manifests: Option<Vec<String>> = request
+            .depots
+            .iter()
+            .map(|depot| depot.manifest_id.clone())
+            .collect();
+        if let Some(manifests) = manifests {
             args.push("-manifest".to_string());
-            args.push(manifest.clone());
+            args.extend(manifests);
         }
     }
 
@@ -232,6 +219,10 @@ pub fn build_args(request: &DownloadRequest) -> Vec<String> {
 
     args.push("-os".to_string());
     args.push(request.platform.depotdownloader_os().to_string());
+    if let Some(bitness) = request.platform.bitness() {
+        args.push("-osarch".to_string());
+        args.push(bitness.to_string());
+    }
     args.push("-dir".to_string());
     args.push(request.work_dir.to_string_lossy().into_owned());
 
@@ -239,15 +230,73 @@ pub fn build_args(request: &DownloadRequest) -> Vec<String> {
         args.push("-validate".to_string());
     }
 
-    if !request.credentials.is_anonymous() {
-        args.push("-username".to_string());
-        args.push(request.credentials.username.trim().to_string());
-        if has_steam_guard_code(request.steam_guard_code.as_deref()) {
-            args.push("-no-mobile".to_string());
-        }
-    }
-
+    args.extend(login_args(
+        &request.credentials,
+        request.steam_guard_code.as_deref(),
+    ));
     args
+}
+
+fn login_args(credentials: &super::Credentials, steam_guard_code: Option<&str>) -> Vec<String> {
+    if credentials.is_anonymous() {
+        return Vec::new();
+    }
+    let mut args = vec![
+        "-username".to_string(),
+        credentials.username.trim().to_string(),
+    ];
+    if credentials.qr_session {
+        // Reads the token stored by the QR sign-in.
+        args.push("-remember-password".to_string());
+    } else if has_steam_guard_code(steam_guard_code) {
+        args.push("-no-mobile".to_string());
+    }
+    args
+}
+
+/// DepotDownloader succeeds without downloading anything when Steam offers no
+/// depot of the build to the account.
+fn check_availability(
+    request: &DownloadRequest,
+    output: &CommandOutput,
+) -> Result<(), DownloadError> {
+    let refused: Vec<&str> = output
+        .output
+        .lines()
+        .filter_map(|line| {
+            line.trim()
+                .strip_prefix("Depot ")?
+                .strip_suffix(" is not available from this account.")
+        })
+        .collect();
+    let received = verify::manifests_in(&request.work_dir.join(".DepotDownloader"))
+        .is_ok_and(|manifests| !manifests.is_empty());
+    if refused.is_empty() || received {
+        return Ok(());
+    }
+    Err(DownloadError::Failed(format!(
+        "Steam does not offer the {} build to this account (depots {})",
+        request.platform.label(),
+        refused.join(", ")
+    )))
+}
+
+/// Without a valid token DepotDownloader falls back to asking for a password,
+/// which would be a confusing error for someone who never gave one.
+fn check_session(
+    credentials: &super::Credentials,
+    output: &CommandOutput,
+) -> Result<(), DownloadError> {
+    let lost = ["Access token was rejected", "Enter account password for"]
+        .iter()
+        .any(|text| output.output.contains(text));
+    if credentials.qr_session && lost {
+        return Err(DownloadError::Failed(
+            "the QR code sign-in has expired; sign in again (CLI: steam-press login --qr, GUI: Settings > Steam account)"
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn has_steam_guard_code(code: Option<&str>) -> bool {
@@ -273,7 +322,7 @@ fn stdin_input(
     credentials: &super::Credentials,
     steam_guard_code: Option<&str>,
 ) -> Result<Option<String>, DownloadError> {
-    if credentials.is_anonymous() {
+    if credentials.is_anonymous() || credentials.qr_session {
         return Ok(None);
     }
     let Some(password) = credentials
@@ -380,6 +429,7 @@ mod tests {
             Credentials {
                 username: "alice".into(),
                 password: Some("secret".into()),
+                qr_session: false,
             },
             &work_dir,
         );
@@ -400,6 +450,7 @@ mod tests {
         let credentials = Credentials {
             username: "alice".into(),
             password: Some("secret".into()),
+            qr_session: false,
         };
         assert_eq!(
             stdin_input(&credentials, Some(" ABCDE ")).unwrap(),
@@ -414,6 +465,7 @@ mod tests {
                 &Credentials {
                     username: "alice".into(),
                     password: Some(" secret ".into()),
+                    qr_session: false,
                 },
                 None
             )
@@ -427,12 +479,56 @@ mod tests {
     }
 
     #[test]
+    fn explains_a_build_the_account_cannot_download() {
+        let dir = crate::test_support::temp_dir("depotdownloader-refused");
+        let request = DownloadRequest::for_job(
+            GameJob::new(Platform::Mac, "1007"),
+            Credentials::anonymous(),
+            &dir,
+        );
+        let output = CommandOutput {
+            code: 0,
+            output: "Depot 1005 is not available from this account.\n".to_string(),
+        };
+        let error = check_availability(&request, &output).unwrap_err();
+        assert!(error.to_string().contains("1005"), "{error}");
+
+        // Refused depots are normal when others were downloaded: DLC not owned.
+        crate::test_support::write_manifest(&dir.join(".DepotDownloader"), 10, 20, &[]);
+        assert!(check_availability(&request, &output).is_ok());
+    }
+
+    #[test]
+    fn a_qr_session_uses_the_stored_token() {
+        let credentials = Credentials {
+            username: "alice".into(),
+            password: None,
+            qr_session: true,
+        };
+        assert_eq!(
+            login_args(&credentials, Some("ABCDE")),
+            ["-username", "alice", "-remember-password"]
+        );
+        assert_eq!(stdin_input(&credentials, None).unwrap(), None);
+        let output = |text: &str| CommandOutput {
+            code: 1,
+            output: text.to_string(),
+        };
+        let expired = output("Access token was rejected (Expired).");
+        let error = check_session(&credentials, &expired).unwrap_err();
+        assert!(error.to_string().contains("sign in again"), "{error}");
+        assert!(check_session(&credentials, &output("disk full")).is_ok());
+        assert!(check_session(&Credentials::anonymous(), &expired).is_ok());
+    }
+
+    #[test]
     fn build_args_adds_no_mobile_only_with_a_code() {
         let mut request = DownloadRequest::for_job(
             GameJob::new(Platform::Linux64, "2379780"),
             Credentials {
                 username: "alice".into(),
                 password: Some("secret".into()),
+                qr_session: false,
             },
             Path::new("/tmp/dl"),
         );
@@ -460,6 +556,7 @@ mod tests {
             Credentials {
                 username: "alice".into(),
                 password: Some("secret".into()),
+                qr_session: false,
             },
             Path::new("/tmp/dl"),
         );
@@ -470,7 +567,7 @@ mod tests {
             },
             DepotSelector {
                 depot_id: "228989".into(),
-                manifest_id: None,
+                manifest_id: Some("222".into()),
             },
         ];
 
@@ -481,14 +578,17 @@ mod tests {
         };
 
         assert!(has_pair("-app", "2379780"));
-        assert!(has_pair("-depot", "2379781"));
-        assert!(has_pair("-manifest", "111"));
-        assert!(has_pair("-depot", "228989"));
+        let joined = args.join(" ");
+        assert!(joined.contains("-depot 2379781 228989 -manifest 111 222 "));
+        assert!(has_pair("-osarch", "64"));
         assert!(has_pair("-branch", "beta"));
         assert!(has_pair("-branchpassword", "pw2"));
         assert!(has_pair("-os", "linux"));
         assert!(has_pair("-dir", "/tmp/dl"));
         assert!(args.contains(&"-validate".to_string()));
-        assert!(!args.join(" ").contains("secret"));
+        assert!(!joined.contains("secret"));
+
+        request.depots[1].manifest_id = None;
+        assert!(!build_args(&request).contains(&"-manifest".to_string()));
     }
 }
