@@ -70,8 +70,9 @@ Binaries land in `target/release/steam-press` and `target/release/steam-press-gu
 
 ## Releases
 
-GitHub Actions publishes one release when the version in
-`crates/steam-press-core/Cargo.toml` has no matching release yet. A build matrix produces the
+Releases are only published by hand: run the `Release` workflow on `main` (Actions > Release >
+Run workflow). It does nothing when the version in `crates/steam-press-core/Cargo.toml` already
+has a release. A build matrix produces the
 same three archives for Linux, macOS (Intel and Apple Silicon) and Windows (x86_64).
 Linux archives are built on Ubuntu 22.04 (glibc 2.35) for broad compatibility:
 

@@ -35,6 +35,7 @@ with an English overview and French guide).
 
 ## Releases
 
-A release is produced by the GitHub Actions `Release` workflow when the
-workspace version has no matching `v*` release. Tags and assets are generated
+A release is produced by running the GitHub Actions `Release` workflow by hand
+on `main`, when the workspace version has no matching `v*` release. Pushes and
+tags never publish anything. Tags and assets are generated
 from the version in `crates/steam-press-core/Cargo.toml`.
