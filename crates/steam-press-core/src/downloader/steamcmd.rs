@@ -857,6 +857,7 @@ mod tests {
         assert_eq!(read_written(&log, &snapshot), "rotated\n");
     }
 
+    #[cfg(unix)]
     #[test]
     fn passes_the_steam_guard_code_to_the_script() {
         use std::os::unix::fs::PermissionsExt;
