@@ -99,6 +99,8 @@ steam-press login
 
 # Or scan a QR code with the Steam mobile app; downloads then use DepotDownloader.
 steam-press login --qr
+# Only for games whose builds Steam does not publish.
+steam-press login --steamcmd
 
 # Find a game by name (add --json for scripts).
 steam-press search "half-life"

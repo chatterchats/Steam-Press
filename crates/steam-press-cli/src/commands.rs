@@ -371,6 +371,15 @@ fn doctor(cli: &Cli) -> Result<ExitCode, String> {
 
 fn login(cli: &Cli, args: &LoginArgs) -> Result<ExitCode, String> {
     let (paths, mut settings) = support::load_settings(cli)?;
+    if args.steamcmd {
+        use std::io::IsTerminal;
+        if cli.json || !std::io::stdin().is_terminal() {
+            return Err("SteamCMD needs a terminal to ask for the password".to_string());
+        }
+        let username = Lookup::load(&paths, &settings).sign_in()?;
+        println!("\nSteamCMD is signed in as {username}.");
+        return Ok(ExitCode::SUCCESS);
+    }
     settings.ensure_key();
     settings.save(&paths).map_err(|error| error.to_string())?;
     if args.qr {
@@ -710,7 +719,7 @@ fn pack(cli: &Cli, args: &PackArgs) -> Result<ExitCode, String> {
         jobs.extend(load_game_queue(file)?.jobs);
     }
     if let Some(appid) = &args.appid {
-        let lookup = Lookup::new(&settings, &credentials);
+        let lookup = Lookup::new(&paths, &settings, &credentials);
         for platform in args.os.platforms(appid, &lookup)? {
             jobs.push(GameJob::new(platform, appid.clone()).with_branch(
                 args.branch.clone(),

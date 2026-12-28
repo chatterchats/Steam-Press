@@ -60,8 +60,8 @@ All notable changes are documented here. The format follows
 - The download engine chosen in Settings is saved.
 - Keeping the prepared folder works when the output is on another drive.
 - Games whose builds are missing from the public metadata service are looked up
-  with SteamCMD, which must remember the sign-in of the saved account
-  (`steamcmd +login <name> +quit`, once). When that fails too, or the branch does not
+  with SteamCMD, after signing it in once with `steam-press login --steamcmd`. It
+  has its own data directory: the Steam client erases that sign-in otherwise. When that fails too, or the branch does not
   exist, `pack` stops (unless the branch has a password) instead of naming the archive `Build.Unknown`.
 - SteamCMD writes the game at the root of its install directory, so archives
   made with it contained no game files. They are now moved to

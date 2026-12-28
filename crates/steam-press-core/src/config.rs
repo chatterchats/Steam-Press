@@ -90,6 +90,11 @@ impl Paths {
         self.data_dir.join("library-checks.json")
     }
 
+    /// Home directory of the SteamCMD that looks up metadata.
+    pub fn steamcmd_home(&self) -> PathBuf {
+        self.data_dir.join("steamcmd")
+    }
+
     /// Results of the last verification of each archive.
     pub fn verifications_file(&self) -> PathBuf {
         self.data_dir.join("verifications.json")

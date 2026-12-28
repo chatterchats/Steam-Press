@@ -235,7 +235,7 @@ pub struct Packer {
 
 impl Packer {
     pub fn new(options: PackOptions) -> Self {
-        let lookup = Lookup::new(&options.settings, &options.credentials);
+        let lookup = Lookup::new(&options.paths, &options.settings, &options.credentials);
         Self::with_preflight(options, Arc::new(move |job| fetch_preflight(job, &lookup)))
     }
 

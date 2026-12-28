@@ -155,6 +155,10 @@ pub struct LoginArgs {
     /// stored; downloads then use DepotDownloader.
     #[arg(long, conflicts_with_all = ["username", "password_stdin"])]
     pub qr: bool,
+    /// Sign SteamCMD in with the saved account, for the games whose builds Steam
+    /// does not publish. SteamCMD asks for the password; it is not stored here.
+    #[arg(long, conflicts_with_all = ["username", "password_stdin", "qr"])]
+    pub steamcmd: bool,
 }
 
 #[derive(Debug, clap::Args)]
