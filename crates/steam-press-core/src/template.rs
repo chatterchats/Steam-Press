@@ -308,6 +308,8 @@ pub struct Release<'a> {
     pub archive: &'a str,
     /// Every depot of the app when it was packed.
     pub known_depots: &'a [String],
+    /// Depots in the archive that belong to separate DLC apps.
+    pub dlc_depots: &'a [String],
 }
 
 /// Adds a build to the release notes, or only renders them again without one,
@@ -337,6 +339,8 @@ pub fn write_info_files(
         directory: Some(output_dir.to_path_buf()),
         packed_at: Utc::now().timestamp(),
         known_depots: release.known_depots.to_vec(),
+        dlc_depots: release.dlc_depots.to_vec(),
+        from_script: false,
         data: data.clone(),
     }));
     if records.is_empty() {
@@ -458,6 +462,7 @@ mod tests {
                 stem: "Balatro.Build.1.public",
                 archive: &archive,
                 known_depots: &[],
+                dlc_depots: &[],
             };
             let paths = write_info_files(&release, Some(&data), true, template).unwrap();
             assert_eq!(paths.len(), 2);
@@ -506,6 +511,7 @@ mod tests {
             stem,
             archive: "Balatro.Build.1.Win64.public",
             known_depots: &[],
+            dlc_depots: &[],
         };
         let paths =
             write_info_files(&release("Balatro.Build.1.public"), None, false, None).unwrap();

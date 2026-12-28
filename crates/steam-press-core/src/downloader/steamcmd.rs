@@ -6,9 +6,10 @@ use super::{
     ToolStatus, WorkshopReport, WorkshopRequest,
 };
 use crate::acf;
-use crate::config::Settings;
+use crate::config::{Paths, Settings};
+use crate::credentials::CredentialStore;
 use crate::events::{CancellationToken, EventSink, PackEvent};
-use crate::{tooling, verify};
+use crate::{tooling, vdf, verify};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -228,6 +229,112 @@ impl Downloader for SteamCmd {
 
     fn cancel_token(&self) -> CancellationToken {
         self.cancel.clone()
+    }
+}
+
+/// How to ask SteamCMD for metadata: the program and the account.
+#[derive(Debug, Clone, Default)]
+pub struct Lookup {
+    binary: Option<PathBuf>,
+    username: Option<String>,
+}
+
+impl Lookup {
+    pub fn new(settings: &Settings, credentials: &super::Credentials) -> Self {
+        Self {
+            binary: settings.steamcmd_path.clone(),
+            username: (!credentials.is_anonymous())
+                .then(|| credentials.username.trim().to_string()),
+        }
+    }
+
+    /// Uses the saved account.
+    pub fn load(paths: &Paths, settings: &Settings) -> Self {
+        let saved = CredentialStore::new(paths).load(&settings.key);
+        let username = saved.ok().flatten().map(|saved| saved.username);
+        let credentials = super::Credentials {
+            username: username.unwrap_or_default(),
+            ..Default::default()
+        };
+        Self::new(settings, &credentials)
+    }
+}
+
+/// Metadata of an app as SteamCMD sees it, in the layout of the public service.
+/// Only an account sees more than that service, and SteamCMD must remember its
+/// sign-in: nobody may be there to answer. An anonymous run is useless, and
+/// would replace what the Steam client keeps in the cache they share.
+pub fn app_info(lookup: &Lookup, appid: &str) -> Result<serde_json::Value, String> {
+    if appid.parse::<u64>().is_err() {
+        return Err(format!("invalid App ID {appid}"));
+    }
+    let username = lookup
+        .username
+        .as_deref()
+        .ok_or("it needs a Steam account; sign in first")?;
+    if username.starts_with(['+', '-', '@']) || username.contains(char::is_whitespace) {
+        return Err(format!("invalid username {username:?}"));
+    }
+    let binary = SteamCmd::new(lookup.binary.clone())
+        .locate()
+        .map_err(|error| error.to_string())?;
+    let mut result = Err(String::new());
+    // The first answer can come before Steam sent the metadata.
+    for _ in 0..2 {
+        let mut command = Command::new(&binary);
+        command
+            .args(["+@NoPromptForPassword", "1", "+login", username])
+            .args(["+app_info_update", "1"])
+            .args(["+app_info_print", appid, "+quit"]);
+        let output = run_streaming(command, &CancellationToken::new(), &EventSink::noop())
+            .map_err(|error| error.to_string())?;
+        if output.output.contains("Cached credentials not found") {
+            return Err(format!(
+                "it is not signed in; run `steamcmd +login {username} +quit` once in a terminal"
+            ));
+        }
+        result = parse_app_info_output(appid, &output.output);
+        if result.is_ok() {
+            break;
+        }
+    }
+    result
+}
+
+fn parse_app_info_output(appid: &str, output: &str) -> Result<serde_json::Value, String> {
+    // `change number : <known>/<latest>`: the two differ when SteamCMD could
+    // not refresh its cache.
+    if let Some((_, numbers)) = output.split_once("change number : ") {
+        let numbers = numbers.split(',').next().unwrap_or_default();
+        if let Some((known, latest)) = numbers.split_once('/') {
+            if known.trim() != latest.trim() {
+                return Err("its metadata is out of date".to_string());
+            }
+        }
+    }
+    let missing = || "it has no metadata for this app".to_string();
+    let start = output
+        .find(&format!("\n\"{appid}\"\n{{"))
+        .ok_or_else(missing)?;
+    let block = &output[start..];
+    // Nested objects are indented.
+    let end = block.find("\n}").ok_or_else(missing)? + 2;
+    let root = vdf::parse(&block[..end])?;
+    let app = root.get(appid).map(to_json).ok_or_else(missing)?;
+    if app.pointer("/depots/branches").is_none() {
+        return Err("Steam does not show the builds of this app to this account".to_string());
+    }
+    Ok(app)
+}
+
+fn to_json(value: &vdf::Value) -> serde_json::Value {
+    match value {
+        vdf::Value::Str(text) => text.clone().into(),
+        vdf::Value::Object(entries) => entries
+            .iter()
+            .map(|(key, value)| (key.clone(), to_json(value)))
+            .collect::<serde_json::Map<_, _>>()
+            .into(),
     }
 }
 
@@ -535,6 +642,36 @@ mod tests {
     use crate::downloader::Credentials;
     use crate::platform::Platform;
     use crate::queue::GameJob;
+
+    #[test]
+    fn app_info_needs_a_remembered_account() {
+        let settings = Settings::default();
+        let error = app_info(&Lookup::new(&settings, &Credentials::anonymous()), "10");
+        assert!(error.unwrap_err().contains("sign in first"));
+        let credentials = Credentials {
+            username: "+quit".into(),
+            ..Default::default()
+        };
+        let error = app_info(&Lookup::new(&settings, &credentials), "10");
+        assert!(error.unwrap_err().contains("invalid username"));
+    }
+
+    #[test]
+    fn reads_app_info_from_the_console_output() {
+        let output = "Waiting for user info...OK\nAppID : 10, change number : 7/7, last change : \
+                      now\n\"10\"\n{\n\t\"common\"\n\t{\n\t\t\"name\"\t\t\"Game\"\n\t}\n\t\"depots\"\n\t{\n\
+                      \t\t\"branches\"\n\t\t{\n\t\t\t\"public\"\n\t\t\t{\n\t\t\t\t\"buildid\"\t\t\"42\"\n\
+                      \t\t\t}\n\t\t}\n\t}\n}\nUnloading Steam API...OK\n";
+        let app = parse_app_info_output("10", output).unwrap();
+        assert_eq!(app["common"]["name"], "Game");
+        assert_eq!(app["depots"]["branches"]["public"]["buildid"], "42");
+
+        assert!(parse_app_info_output("11", output).is_err());
+        let stale = output.replace("7/7", "7/8");
+        assert!(parse_app_info_output("10", &stale).is_err());
+        let restricted = output.replace("branches", "other");
+        assert!(parse_app_info_output("10", &restricted).is_err());
+    }
 
     #[test]
     fn builds_public_script_with_platform_and_validate() {

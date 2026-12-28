@@ -6,12 +6,14 @@
 
 pub mod acf;
 pub mod archive;
+pub mod check;
 pub mod compressor;
 pub mod config;
 pub mod credentials;
 pub mod depot_manifest;
 pub mod depots;
 pub mod diff;
+pub mod dlc;
 pub mod downloader;
 pub mod events;
 pub mod import;

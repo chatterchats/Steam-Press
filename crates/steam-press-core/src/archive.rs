@@ -2,6 +2,7 @@
 
 use crate::compressor::Compressor;
 use crate::config::Settings;
+use crate::naming;
 use crate::tooling;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -119,6 +120,24 @@ pub fn verify_archive(
     } else {
         format!("archive test failed: {detail}")
     })
+}
+
+/// Directory for the archive of a game: its own folder in the output directory.
+/// An archive made before games had folders is still found where it is.
+pub fn game_directory(
+    output_dir: &Path,
+    game_name: &str,
+    appid: &str,
+    stem: &str,
+    compressor: Compressor,
+) -> PathBuf {
+    let directory = output_dir.join(naming::game_folder(game_name, appid));
+    if archive_exists(output_dir, stem, compressor) && !archive_exists(&directory, stem, compressor)
+    {
+        output_dir.to_path_buf()
+    } else {
+        directory
+    }
 }
 
 /// Whether a build was already packed, by any compressor or as a plain folder.

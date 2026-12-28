@@ -1,6 +1,7 @@
 //! Portable, SuperSteamPacker-compatible output naming.
 
 use crate::platform::Platform;
+use unicode_normalization::UnicodeNormalization;
 
 const WINDOWS_ILLEGAL: &[char] = &['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
 
@@ -48,6 +49,37 @@ pub fn install_dir(name: &str) -> String {
         name.to_string()
     } else {
         sanitize_install_dir(name)
+    }
+}
+
+/// `<Game>-<appid>`, the folder that holds every archive of a game. Same rules as
+/// `steam-clean-backup.sh`, so both tools can share an output directory.
+pub fn game_folder(name: &str, appid: &str) -> String {
+    let mut label = String::new();
+    for character in name.nfkc() {
+        if character.is_alphanumeric() || matches!(character, '_' | '.') {
+            label.push(character);
+        } else if !label.ends_with('-') {
+            label.push('-');
+        }
+    }
+    let edges = ['.', '-', '_'];
+    let mut short = String::new();
+    for character in label.trim_matches(edges).chars().take(100) {
+        if short.len() + character.len_utf8() > 120 {
+            break;
+        }
+        short.push(character);
+    }
+    let label = match short.trim_end_matches(edges) {
+        "" => "Game",
+        label => label,
+    };
+    let appid = appid.trim();
+    if label == format!("App-{appid}") {
+        label.to_string()
+    } else {
+        format!("{label}-{appid}")
     }
 }
 
@@ -104,6 +136,31 @@ mod tests {
         assert_eq!(sanitize_install_dir("Game/Name\\Test"), "GameNameTest");
         assert_eq!(install_dir("Assassin's Creed"), "Assassin's Creed");
         assert_eq!(install_dir("../Game"), sanitize_install_dir("../Game"));
+    }
+
+    #[test]
+    fn game_folders_match_steam_clean_backup() {
+        // Expected values come from the script's own `archive_prefix`.
+        for (name, appid, expected) in [
+            (
+                "R.I.P. - Reincarnation Insurance Program",
+                "3985950",
+                "R.I.P.-Reincarnation-Insurance-Program-3985950",
+            ),
+            ("X4: Foundations", "392160", "X4-Foundations-392160"),
+            (
+                "Zombies Aren't Real",
+                "5185890",
+                "Zombies-Aren-t-Real-5185890",
+            ),
+            ("Café Game™", "10", "Café-GameTM-10"),
+            ("S.T.A.L.K.E.R.", "20", "S.T.A.L.K.E.R-20"),
+            ("東方 Project", "30", "東方-Project-30"),
+            ("../..", "40", "Game-40"),
+            ("App 50", "50", "App-50"),
+        ] {
+            assert_eq!(game_folder(name, appid), expected);
+        }
     }
 
     #[test]

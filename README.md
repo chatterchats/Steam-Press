@@ -122,6 +122,9 @@ steam-press pack --appid 2379780 --os lin64 --fresh
 # Which archives are outdated?
 steam-press library check
 
+# Compare every archived file with Steam's manifests (one App ID, one file, or all).
+steam-press library verify 2379780
+
 # One archive per system the game supports (Windows, Linux, macOS).
 steam-press pack --appid 2379780 --os all
 
@@ -163,7 +166,8 @@ history entries can open their output folder or be queued again.
 
 - Config: `$XDG_CONFIG_HOME/steam-press/` (`settings.ini`, `depots.ini`, queues, templates).
 - Data: `$XDG_DATA_HOME/steam-press/`.
-- Work directory: `~/SteamPress/`, output in `~/SteamPress/Completed`.
+- Work directory: `~/SteamPress/`, output in
+  `~/SteamPress/Completed/<Game>-<appid>/`.
 - `STEAM_PRESS_HOME` overrides the whole layout.
 
 `settings.ini` keeps SuperSteamPacker's `[SSP]` keys (`compressor`, `customcompressoption`,

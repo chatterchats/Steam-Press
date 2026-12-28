@@ -4,6 +4,7 @@ use crate::acf::{self, AcfDepot, AcfJob, SharedDepot};
 use crate::archive;
 use crate::config::{Paths, Settings};
 use crate::depots::DepotNames;
+use crate::downloader::steamcmd::Lookup;
 use crate::events::{EventSink, FinishStatus, PackEvent, Stage};
 use crate::naming;
 use crate::pack::{compress_directory, CompressOutcome, PackStatus, PipelineError};
@@ -182,7 +183,8 @@ pub fn import_local(
     sink: EventSink,
 ) -> Result<ImportOutcome, PipelineError> {
     // Online metadata is only used for descriptions; the import works without.
-    let info = match crate::steam::fetch_app_info(&options.appid, &options.branch) {
+    let lookup = Lookup::load(&options.paths, &options.settings);
+    let info = match crate::steam::fetch_app_info(&options.appid, &options.branch, &lookup) {
         Ok(info) => Some(info),
         Err(error) => {
             sink.emit(PackEvent::Log(format!("Steam metadata warning: {error}")));
@@ -251,8 +253,15 @@ pub fn import_local_with_info(
     let install_dir = installation.install_dir.clone();
     let build_id = installation.build_id.clone();
     let stem = naming::output_stem(&name, &build_id, platform, &options.branch);
-    let output_dir = options.settings.output_dir(&options.paths);
-    fs::create_dir_all(&output_dir).map_err(|error| PipelineError::Io(error.to_string()))?;
+    let output_root = options.settings.output_dir(&options.paths);
+    fs::create_dir_all(&output_root).map_err(|error| PipelineError::Io(error.to_string()))?;
+    let output_dir = archive::game_directory(
+        &output_root,
+        &name,
+        &options.appid,
+        &stem,
+        options.settings.compressor,
+    );
 
     if let Ok(parts) = archive::archive_parts(&output_dir, &stem, options.settings.compressor) {
         if !parts.is_empty() {
@@ -427,12 +436,21 @@ pub fn import_local_with_info(
         .flat_map(|info| &info.depots)
         .map(|depot| depot.depot_id.clone())
         .collect();
+    let dlc_depots: Vec<String> = installation
+        .depots
+        .iter()
+        .filter(|(depot_id, _, dlc)| {
+            dlc.is_some() && !known_depots.is_empty() && !known_depots.contains(depot_id)
+        })
+        .map(|(depot_id, _, _)| depot_id.clone())
+        .collect();
     let release = template::Release {
         output_dir: &output_dir,
         records_dir: &options.paths.releases_dir(),
         stem: &naming::release_stem(&name, &build_id, &options.branch),
         archive: &stem,
         known_depots: &known_depots,
+        dlc_depots: &dlc_depots,
     };
     template::write_info_files(
         &release,

@@ -1,12 +1,13 @@
 //! Games already archived, and whether Steam has newer files for them.
 
-use crate::archive;
 use crate::config::{Paths, Settings};
+use crate::downloader::steamcmd::Lookup;
 use crate::events::CancellationToken;
 use crate::platform::Platform;
 use crate::queue::GameJob;
 use crate::steam::{self, BranchState};
 use crate::template::TemplateData;
+use crate::{archive, check as script};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -32,6 +33,12 @@ pub struct Record {
     /// Every depot the app had, to recognize the ones added later.
     #[serde(default)]
     pub known_depots: Vec<String>,
+    /// Depots of separate DLC apps. The game's metadata does not describe them.
+    #[serde(default)]
+    pub dlc_depots: Vec<String>,
+    /// Made by `steam-clean-backup.sh`.
+    #[serde(skip)]
+    pub from_script: bool,
     pub data: TemplateData,
 }
 
@@ -66,6 +73,10 @@ pub enum ArchiveStatus {
     /// Steam has a newer build, but this system's files are the same.
     SameFiles,
     Outdated,
+    /// Outdated, but the user does not want this build.
+    Ignored,
+    /// The archive does not tell what it contains.
+    Unknown,
 }
 
 impl ArchiveStatus {
@@ -75,6 +86,8 @@ impl ArchiveStatus {
             Self::Current => "Up to date",
             Self::SameFiles => "Up to date (same files)",
             Self::Outdated => "Update available",
+            Self::Ignored => "Update ignored",
+            Self::Unknown => "Unknown build",
         }
     }
 
@@ -84,6 +97,8 @@ impl ArchiveStatus {
             Self::Current => "current",
             Self::SameFiles => "sameFiles",
             Self::Outdated => "outdated",
+            Self::Ignored => "ignored",
+            Self::Unknown => "unknown",
         }
     }
 }
@@ -97,6 +112,8 @@ pub struct ArchivedSystem {
     pub build_id: String,
     pub size: u64,
     pub status: ArchiveStatus,
+    /// Made by `steam-clean-backup.sh`.
+    pub from_script: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -132,10 +149,20 @@ impl LibraryGame {
             .collect()
     }
 
+    pub fn has_script_archive(&self) -> bool {
+        self.systems.iter().any(|system| system.from_script)
+    }
+
     pub fn is_outdated(&self) -> bool {
         self.systems
             .iter()
             .any(|system| system.status == ArchiveStatus::Outdated)
+    }
+
+    pub fn has_ignored_update(&self) -> bool {
+        self.systems
+            .iter()
+            .any(|system| system.status == ArchiveStatus::Ignored)
     }
 
     /// Whether the daily check should look at this game now.
@@ -156,6 +183,8 @@ struct Check {
     checked_at: i64,
     error: Option<String>,
     state: Option<BranchState>,
+    /// Build the user does not want. A later one is announced again.
+    ignored_build: Option<String>,
 }
 
 impl Check {
@@ -185,6 +214,16 @@ fn save_checks(paths: &Paths, checks: &HashMap<GameKey, Check>) -> io::Result<()
     fs::rename(temporary, path)
 }
 
+/// Stops announcing one build of a game, or announces it again with `None`.
+pub fn ignore_build(paths: &Paths, game: &GameKey, build_id: Option<&str>) -> io::Result<()> {
+    let mut checks = load_checks(paths);
+    if let Some(check) = checks.get_mut(game) {
+        check.ignored_build = build_id.map(str::to_string);
+        save_checks(paths, &checks)?;
+    }
+    Ok(())
+}
+
 fn status(record: &Record, platform: Platform, check: Option<&Check>) -> ArchiveStatus {
     let Some((check, state)) = check.and_then(|check| Some((check, check.state.as_ref()?))) else {
         return ArchiveStatus::NotChecked;
@@ -193,14 +232,22 @@ fn status(record: &Record, platform: Platform, check: Option<&Check>) -> Archive
     if check.checked_at < record.packed_at || state.build_id == record.data.build_id {
         return ArchiveStatus::Current;
     }
-    let changed = record.data.depots.iter().any(|depot| {
-        match state.depots.get(&depot.depot_id) {
-            // Shared with another app: this one does not tell its version.
-            Some(current) if current.manifest_id.is_empty() => false,
-            Some(current) => current.manifest_id != depot.manifest_id,
-            None => !steam::is_redistributable(&depot.depot_id),
-        }
-    });
+    if record.data.depots.is_empty() && record.data.build_id.is_empty() {
+        return ArchiveStatus::Unknown;
+    }
+    // An encrypted archive of the script only tells its build.
+    let unlisted = record.data.depots.is_empty();
+    let own =
+        |depot: &&crate::template::TemplateDepot| !record.dlc_depots.contains(&depot.depot_id);
+    let changed = unlisted
+        || record.data.depots.iter().filter(own).any(|depot| {
+            match state.depots.get(&depot.depot_id) {
+                // Shared with another app: this one does not tell its version.
+                Some(current) if current.manifest_id.is_empty() => false,
+                Some(current) => current.manifest_id != depot.manifest_id,
+                None => !steam::is_redistributable(&depot.depot_id),
+            }
+        });
     let system = platform.steamcmd_platform();
     let added = !record.known_depots.is_empty()
         && state.depots.iter().any(|(depot_id, depot)| {
@@ -208,10 +255,12 @@ fn status(record: &Record, platform: Platform, check: Option<&Check>) -> Archive
                 && !record.known_depots.contains(depot_id)
                 && (depot.systems.is_empty() || depot.systems.iter().any(|name| name == system))
         });
-    if changed || added {
-        ArchiveStatus::Outdated
-    } else {
+    if !changed && !added {
         ArchiveStatus::SameFiles
+    } else if check.ignored_build.as_ref() == Some(&state.build_id) {
+        ArchiveStatus::Ignored
+    } else {
+        ArchiveStatus::Outdated
     }
 }
 
@@ -230,6 +279,11 @@ pub fn load(paths: &Paths, settings: &Settings) -> Vec<LibraryGame> {
                 groups.entry(key).or_default().push(record);
             }
         }
+    }
+
+    for record in script::script_archives(&output_dir) {
+        let key = (record.data.app_id.clone(), record.data.branch.clone());
+        groups.entry(key).or_default().push(record);
     }
 
     let checks = load_checks(paths);
@@ -256,6 +310,7 @@ pub fn load(paths: &Paths, settings: &Settings) -> Vec<LibraryGame> {
                         directory,
                         build_id: record.data.build_id.clone(),
                         status: status(record, *platform, check),
+                        from_script: record.from_script,
                     })
                 })
                 .collect();
@@ -284,14 +339,16 @@ pub fn load(paths: &Paths, settings: &Settings) -> Vec<LibraryGame> {
 /// arrive; read them with [`load`].
 pub fn check(
     paths: &Paths,
+    settings: &Settings,
     games: &[GameKey],
     cancel: &CancellationToken,
     progress: impl Fn(usize, usize),
 ) -> Result<(), String> {
+    let lookup = Lookup::load(paths, settings);
     check_with(paths, games, cancel, progress, |appid, branch| {
         // Requests are spread to stay clear of the service's limit.
         std::thread::sleep(Duration::from_millis(500));
-        steam::fetch_branch_state(appid, branch)
+        steam::fetch_branch_state(appid, branch, &lookup)
     })
 }
 
@@ -353,6 +410,8 @@ mod tests {
             directory: None,
             packed_at,
             known_depots: vec!["11".into(), "12".into()],
+            dlc_depots: Vec::new(),
+            from_script: false,
             data: TemplateData {
                 game_name: "Game".into(),
                 app_id: "10".into(),
@@ -477,6 +536,83 @@ mod tests {
         fs::remove_dir_all(output.join("Game.Build.3.Win64.public")).unwrap();
         fs::remove_dir_all(output.join("Game.Build.1.Win64.public")).unwrap();
         assert!(load(&paths, &Settings::default()).is_empty());
+    }
+
+    #[test]
+    fn dlc_from_another_app_is_not_a_change() {
+        let paths = Paths::under(temp_dir("library-dlc"));
+        let mut packed = record("Win64", "1", "a", 0);
+        packed.data.depots.push(TemplateDepot {
+            depot_id: "30".into(),
+            manifest_id: "x".into(),
+            ..Default::default()
+        });
+        packed.dlc_depots = vec!["30".into()];
+        store(&paths, &[packed]);
+        check_once(&paths, state("2", &[("11", "a", &["windows"])]));
+        let games = load(&paths, &Settings::default());
+        assert_eq!(games[0].systems[0].status, ArchiveStatus::SameFiles);
+    }
+
+    #[test]
+    fn archives_of_the_script_are_listed() {
+        let paths = Paths::under(temp_dir("library-script"));
+        let folder = Settings::default().output_dir(&paths).join("Game-10");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("Game-10-1-windows.7z"), b"x").unwrap();
+        let linux = "Game-10-manifest-e5ad85935b4d1e22536c-linux.7z";
+        fs::write(folder.join(linux), b"x").unwrap();
+        fs::write(
+            folder.join(format!("{linux}.csf.json")),
+            r#"{"name":"The Game","branch":"public","depot_manifests":["12_7.manifest"]}"#,
+        )
+        .unwrap();
+        // Newer than the files, or they would count as packed after the check.
+        let check = Check {
+            appid: "10".into(),
+            branch: "public".into(),
+            checked_at: Utc::now().timestamp() + 5,
+            state: Some(state(
+                "2",
+                &[("11", "a", &["windows"]), ("12", "7", &["linux"])],
+            )),
+            ..Default::default()
+        };
+        save_checks(
+            &paths,
+            &HashMap::from([(("10".into(), "public".into()), check)]),
+        )
+        .unwrap();
+        let games = load(&paths, &Settings::default());
+        assert_eq!(games.len(), 1);
+        let systems = &games[0].systems;
+        assert!(systems.iter().all(|system| system.from_script));
+        assert_eq!(systems[0].status, ArchiveStatus::Outdated);
+        assert_eq!(systems[1].status, ArchiveStatus::SameFiles);
+        assert_eq!(systems[1].size, 1);
+    }
+
+    #[test]
+    fn an_ignored_update_stays_hidden_until_the_next_build() {
+        let paths = Paths::under(temp_dir("library-ignored"));
+        store(&paths, &[record("Win64", "1", "a", 0)]);
+        let game = || load(&paths, &Settings::default()).remove(0);
+        let windows: &[&str] = &["windows"];
+        check_once(&paths, state("2", &[("11", "a2", windows)]));
+
+        ignore_build(&paths, &game().key(), Some("2")).unwrap();
+        // Checking again does not bring it back.
+        check_once(&paths, state("2", &[("11", "a2", windows)]));
+        assert!(game().has_ignored_update());
+        assert!(!game().is_outdated());
+        assert!(game().update_jobs().is_empty());
+
+        ignore_build(&paths, &game().key(), None).unwrap();
+        assert!(game().is_outdated());
+
+        ignore_build(&paths, &game().key(), Some("2")).unwrap();
+        check_once(&paths, state("3", &[("11", "a3", windows)]));
+        assert!(game().is_outdated());
     }
 
     #[test]

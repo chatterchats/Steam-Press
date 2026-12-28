@@ -175,10 +175,15 @@ pub struct WorkshopReport {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DownloadError {
-    MissingTool { tool: String, expected: String },
+    MissingTool {
+        tool: String,
+        expected: String,
+    },
     InvalidCredentials,
     RateLimited,
     NoSubscription,
+    /// The account has the app, but not these files.
+    NotOffered(String),
     SteamGuardRequired,
     Failed(String),
     Cancelled,
@@ -200,7 +205,7 @@ impl fmt::Display for DownloadError {
             Self::SteamGuardRequired => formatter.write_str(
                 "Steam Guard code required or mobile approval missing; approve the login or enter a fresh code, then retry (CLI: --steam-guard-code, GUI: Settings > Steam account)",
             ),
-            Self::Failed(message) => formatter.write_str(message),
+            Self::NotOffered(message) | Self::Failed(message) => formatter.write_str(message),
             Self::Cancelled => formatter.write_str("operation cancelled"),
         }
     }
