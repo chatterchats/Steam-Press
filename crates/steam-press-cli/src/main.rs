@@ -71,6 +71,8 @@ pub enum Command {
         #[command(subcommand)]
         action: LibraryAction,
     },
+    /// Put an archived game back into a Steam library.
+    Restore(RestoreArgs),
     /// Render release notes.
     Template {
         #[command(subcommand)]
@@ -270,6 +272,29 @@ pub struct ImportArgs {
     pub no_compress: bool,
     #[arg(long)]
     pub fresh: bool,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct RestoreArgs {
+    /// App ID of an archived game, or path of a .7z or .rar archive.
+    pub target: String,
+    /// System to restore, when the game was archived for several.
+    #[arg(long, value_enum)]
+    pub os: Option<OsArg>,
+    #[arg(long, default_value = "public")]
+    pub branch: String,
+    /// Steam library to use, when there are several.
+    #[arg(long, value_name = "DIR")]
+    pub library: Option<PathBuf>,
+    /// Password, when it is not the one of the settings.
+    #[arg(long)]
+    pub password: Option<String>,
+    /// Folder Steam uses for the game, when the archive does not tell.
+    #[arg(long, value_name = "NAME")]
+    pub install_dir: Option<String>,
+    /// Do not ask for confirmation.
+    #[arg(short, long)]
+    pub yes: bool,
 }
 
 #[derive(Debug, clap::Args)]

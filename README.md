@@ -125,6 +125,9 @@ steam-press library check
 # Compare every archived file with Steam's manifests (one App ID, one file, or all).
 steam-press library verify 2379780
 
+# Put an archived game back into a Steam library (quit Steam first).
+steam-press restore 2379780 --os lin64
+
 # One archive per system the game supports (Windows, Linux, macOS).
 steam-press pack --appid 2379780 --os all
 

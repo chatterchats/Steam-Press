@@ -14,6 +14,7 @@ use crate::verify::{self, Inventory, VerifyError};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -154,8 +155,62 @@ pub fn verify_archive(
 ) -> Result<usize, VerifyError> {
     let plain = directory.join(stem);
     if plain.is_dir() {
-        return verify_contents(&plain, cancel);
+        return verify_contents(&plain, cancel).map(|contents| contents.files);
     }
+    let staging = unpack(settings, work_dir, directory, stem, password, cancel)?;
+    verify_contents(&staging.0, cancel).map(|contents| contents.files)
+}
+
+const STAGING: &str = ".steam-press-unpacked-";
+
+/// Deletes what a run that was killed left behind.
+fn remove_abandoned(parent: &Path) {
+    // Without /proc, there is no telling whether a run is still going.
+    if !Path::new("/proc/self").exists() {
+        return;
+    }
+    for entry in fs::read_dir(parent).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let process = name
+            .strip_prefix(STAGING)
+            .and_then(|rest| rest.split_once('-'))
+            .map(|(process, _)| process)
+            .filter(|process| is_number(process));
+        if process.is_some_and(|process| !Path::new("/proc").join(process).exists()) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// Temporary directory, deleted when it is no longer needed.
+pub(crate) struct Staging(pub PathBuf);
+
+impl Staging {
+    pub(crate) fn new(parent: &Path) -> io::Result<Self> {
+        let number = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!("{STAGING}{}-{number}", std::process::id()));
+        fs::create_dir_all(parent)?;
+        remove_abandoned(parent);
+        fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Checks the checksums of an archive and unpacks it below `parent`.
+pub(crate) fn unpack(
+    settings: &Settings,
+    parent: &Path,
+    directory: &Path,
+    stem: &str,
+    password: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<Staging, VerifyError> {
     let found = [Compressor::SevenZip, Compressor::Rar]
         .into_iter()
         .find_map(|compressor| {
@@ -167,16 +222,13 @@ pub fn verify_archive(
     };
     check_sums(directory, stem, cancel)?;
 
-    let number = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let target = work_dir.join(format!(".verify-{}-{number}", std::process::id()));
-    fs::create_dir_all(&target).map_err(|error| error.to_string())?;
+    let staging = Staging::new(parent)
+        .map_err(|error| VerifyError::Failed(format!("{}: {error}", parent.display())))?;
     let password = password
         .filter(|password| !password.is_empty())
         .unwrap_or_else(|| settings.archive_password());
-    let result = extract(settings, compressor, &first, &target, password, cancel)
-        .and_then(|()| verify_contents(&target, cancel));
-    let _ = fs::remove_dir_all(&target);
-    result
+    extract(settings, compressor, &first, &staging.0, password, cancel)?;
+    Ok(staging)
 }
 
 /// Compares the archive with its `sha256sum` file, if there is one.
@@ -263,7 +315,7 @@ fn extract(
         let needed = size.saturating_add(settings.disk_margin_mb.saturating_mul(1024 * 1024));
         if fs2::available_space(target).is_ok_and(|free| free < needed) {
             return Err(VerifyError::Failed(format!(
-                "checking this archive needs {:.1} GiB free in {}",
+                "unpacking this archive needs {:.1} GiB free in {}",
                 needed as f64 / f64::from(1u32 << 30),
                 target.parent().unwrap_or(target).display()
             )));
@@ -307,8 +359,21 @@ fn has_links(listing: &str) -> Result<bool, String> {
 
 pub const WRONG_PASSWORD: &str = "the archive has another password";
 
+/// An unpacked archive whose files are all proven intact.
+pub(crate) struct Contents {
+    pub files: usize,
+    /// Folder of the game, and what it holds.
+    pub game: PathBuf,
+    pub inventory: Inventory,
+    /// Steam's manifest of the installed game, if the archive has one.
+    pub app_manifest: Option<PathBuf>,
+}
+
 /// Checks an unpacked archive of either tool.
-fn verify_contents(root: &Path, cancel: &CancellationToken) -> Result<usize, VerifyError> {
+pub(crate) fn verify_contents(
+    root: &Path,
+    cancel: &CancellationToken,
+) -> Result<Contents, VerifyError> {
     let check = |depots: &[(String, String)], cache: &Path, game: &Path| {
         let inventory = Inventory::load(depots, &[cache.to_path_buf()])?;
         inventory.verify(game, cancel)?;
@@ -322,7 +387,7 @@ fn verify_contents(root: &Path, cancel: &CancellationToken) -> Result<usize, Ver
                 verify::summarize(&unexpected)
             )));
         }
-        Ok(inventory.entries.len())
+        Ok(inventory)
     };
     let manifests = |cache: &Path| {
         let found = verify::manifests_in(cache).map_err(|error| error.to_string())?;
@@ -338,7 +403,19 @@ fn verify_contents(root: &Path, cancel: &CancellationToken) -> Result<usize, Ver
 
     if root.join("metadata/backup.json").is_file() {
         let cache = root.join("metadata/depotcache");
-        return check(&manifests(&cache)?, &cache, &root.join("game"));
+        let game = root.join("game");
+        let inventory = check(&manifests(&cache)?, &cache, &game)?;
+        let app_manifest = fs::read_dir(root.join("metadata"))
+            .map_err(|error| error.to_string())?
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.extension().is_some_and(|extension| extension == "acf"));
+        return Ok(Contents {
+            files: inventory.entries.len(),
+            game,
+            inventory,
+            app_manifest,
+        });
     }
 
     let cache = root.join("depotcache");
@@ -359,19 +436,20 @@ fn verify_contents(root: &Path, cancel: &CancellationToken) -> Result<usize, Ver
                 .map(|depot| (depot.depot_id, depot.manifest))
                 .collect();
             let shared = manifest.appid.as_deref() == Some(crate::steam::REDIST_APPID);
-            apps.push((shared, folder, depots));
+            apps.push((shared, folder, depots, path));
         }
     }
     // Shared redistributables have their own folder. Every other manifest,
     // even of a depot the app manifest does not list, is about the game.
-    apps.sort_by_key(|(shared, _, _)| !shared);
-    if apps.iter().filter(|(shared, _, _)| !shared).count() != 1 {
+    apps.sort_by_key(|(shared, ..)| !shared);
+    if apps.iter().filter(|(shared, ..)| !shared).count() != 1 {
         return Err(VerifyError::Failed(
             "it does not contain exactly one game".to_string(),
         ));
     }
     let mut files = 0;
-    for (shared, folder, depots) in apps {
+    let mut found = None;
+    for (shared, folder, depots, path) in apps {
         let depots = if shared {
             remaining.retain(|depot| !depots.contains(depot));
             depots
@@ -384,9 +462,20 @@ fn verify_contents(root: &Path, cancel: &CancellationToken) -> Result<usize, Ver
             }
             remaining.clone()
         };
-        files += check(&depots, &cache, &steamapps.join("common").join(folder))?;
+        let game = steamapps.join("common").join(folder);
+        let inventory = check(&depots, &cache, &game)?;
+        files += inventory.entries.len();
+        if !shared {
+            found = Some((game, inventory, path));
+        }
     }
-    Ok(files)
+    let (game, inventory, path) = found.ok_or_else(|| "the game is missing".to_string())?;
+    Ok(Contents {
+        files,
+        game,
+        inventory,
+        app_manifest: Some(path),
+    })
 }
 
 #[cfg(test)]
@@ -431,6 +520,23 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn staging_directories_do_not_accumulate() {
+        let root = temp_dir("staging");
+        let abandoned = root.join(format!("{STAGING}4294967295-0"));
+        let other = root.join(format!("{STAGING}notes"));
+        fs::create_dir_all(abandoned.join("game")).unwrap();
+        fs::create_dir(&other).unwrap();
+        let first = Staging::new(&root).unwrap();
+        let second = Staging::new(&root).unwrap();
+        assert!(!abandoned.exists());
+        assert!(other.exists() && first.0.exists() && second.0.exists());
+        let path = first.0.clone();
+        drop(first);
+        assert!(!path.exists());
+    }
+
     #[test]
     fn refuses_files_stored_below_a_link() {
         let entry = |path: &str, mode: &str| format!("Path = {path}\nAttributes = A {mode}\n\n");
@@ -461,7 +567,7 @@ mod tests {
             1,
             &[ManifestFile::File("a", b"a")],
         );
-        assert_eq!(verify_contents(&root, &cancel), Ok(1));
+        assert_eq!(verify_contents(&root, &cancel).unwrap().files, 1);
         fs::write(root.join("steamapps/common/Game/b"), b"b").unwrap();
         assert!(verify_contents(&root, &cancel).is_err());
 
@@ -475,7 +581,7 @@ mod tests {
             &[ManifestFile::File("a", b"a")],
         );
         fs::write(root.join("metadata/backup.json"), b"{}").unwrap();
-        assert_eq!(verify_contents(&root, &cancel), Ok(1));
+        assert_eq!(verify_contents(&root, &cancel).unwrap().files, 1);
         fs::write(root.join("game/a"), b"b").unwrap();
         assert!(verify_contents(&root, &cancel).is_err());
     }

@@ -41,6 +41,7 @@ produisent pas d'objet JSON, même avec `--json`.
 | `depots lookup` | `depotId`, `name` |
 | `depots list` | `count`, `depots[]` |
 | `pack` | `jobs[]` (`job`, `status`, `error`, `output`, `infoFiles`, `buildId`, `durationMs`, `depots[]`, `dlc[]`) |
+| `restore` | `appId`, `name`, `folder`, `verifiedFiles`, `registered` |
 | `library verify` | `archives[]` (`archive`, `ok`, `verifiedFiles`, `error`) |
 | `template render` | `rendered` |
 | `library list/check` | `games[]` (`appId`, `name`, `branch`, `latestBuild`, `checkedAt`, `error`, `olderArchives`, `systems[]`) |

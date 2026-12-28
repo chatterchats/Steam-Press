@@ -26,6 +26,7 @@ use steam_press_core::library::{self, ArchiveStatus, GameKey, LibraryGame};
 use steam_press_core::pack::{PackOptions, Packer};
 use steam_press_core::platform::Platform;
 use steam_press_core::queue::{GameJob, WorkshopJob};
+use steam_press_core::restore::{self, Restored, SteamLibrary};
 use steam_press_core::steam::StoreSearchItem;
 use steam_press_core::tooling;
 use steam_press_core::workshop::WorkshopPacker;
@@ -135,6 +136,25 @@ struct ArchiveCheck {
     receiver: Receiver<(ArchiveKey, Result<usize, String>)>,
     cancel: CancellationToken,
     left: usize,
+}
+
+/// Choices made before restoring a game, and the progress of the restoration.
+struct RestoreDialog {
+    name: String,
+    appid: String,
+    systems: Vec<(Platform, ArchiveKey)>,
+    libraries: Vec<SteamLibrary>,
+    system: usize,
+    library: usize,
+    /// Set while the game is being restored.
+    running: Option<(Receiver<RestoreMessage>, CancellationToken)>,
+    message: String,
+    error: Option<String>,
+}
+
+enum RestoreMessage {
+    Progress(String),
+    Finished(Result<Restored, String>),
 }
 
 /// Directory and name of an archive.
@@ -318,6 +338,7 @@ pub struct SteamPressApp {
     library_filter: String,
     library_check: Option<LibraryCheck>,
     archive_check: Option<ArchiveCheck>,
+    restore: Option<RestoreDialog>,
     archive_results: HashMap<ArchiveKey, Result<usize, String>>,
     /// For the archives that do not use the one of the settings. Never saved.
     archive_password: String,
@@ -351,6 +372,39 @@ pub struct SteamPressApp {
     close_dialog: bool,
     receiver: Option<Receiver<WorkerEvent>>,
     cancel_hook: Option<SharedHook>,
+}
+
+impl RestoreDialog {
+    fn new(game: &LibraryGame) -> Self {
+        let systems: Vec<_> = game
+            .systems
+            .iter()
+            .map(|system| {
+                let archive = (system.directory.clone(), system.archive.clone());
+                (system.platform, archive)
+            })
+            .collect();
+        // The version made for this computer, when there is one.
+        let native = |platform: &Platform| match platform {
+            Platform::Linux64 | Platform::Linux32 => cfg!(target_os = "linux"),
+            Platform::Mac => cfg!(target_os = "macos"),
+            _ => cfg!(windows),
+        };
+        Self {
+            name: game.name.clone(),
+            appid: game.appid.clone(),
+            system: systems
+                .iter()
+                .position(|(platform, _)| native(platform))
+                .unwrap_or(0),
+            systems,
+            libraries: restore::steam_libraries(),
+            library: 0,
+            running: None,
+            message: String::new(),
+            error: None,
+        }
+    }
 }
 
 impl SteamPressApp {
@@ -454,6 +508,7 @@ impl SteamPressApp {
             library_filter: String::new(),
             library_check: None,
             archive_check: None,
+            restore: None,
             archive_results: HashMap::new(),
             archive_password: String::new(),
             library_auto: true,
@@ -553,6 +608,152 @@ impl SteamPressApp {
             progress,
             manual,
         });
+    }
+
+    fn start_restore(&mut self) {
+        let Some(dialog) = &mut self.restore else {
+            return;
+        };
+        let (Some((_, archive)), Some(library)) = (
+            dialog.systems.get(dialog.system).cloned(),
+            dialog.libraries.get(dialog.library).cloned(),
+        ) else {
+            return;
+        };
+        let (sender, receiver) = mpsc::channel();
+        let cancel = CancellationToken::new();
+        let (settings, password) = (self.settings.clone(), self.archive_password.clone());
+        let (appid, token) = (dialog.appid.clone(), cancel.clone());
+        dialog.error = None;
+        dialog.message = "Checking the archive".to_string();
+        dialog.running = Some((receiver, cancel));
+        std::thread::spawn(move || {
+            let request = restore::Request {
+                settings: &settings,
+                directory: &archive.0,
+                archive: &archive.1,
+                password: Some(&password),
+                appid: Some(&appid),
+                library: &library,
+                install_dir: None,
+            };
+            let result = restore::restore(&request, &token, &|message| {
+                let _ = sender.send(RestoreMessage::Progress(message.to_string()));
+            });
+            let result = result.map_err(|error| error.to_string());
+            let _ = sender.send(RestoreMessage::Finished(result));
+        });
+    }
+
+    fn restore_dialog(&mut self, context: &egui::Context, palette: &Palette) {
+        let Some(dialog) = &mut self.restore else {
+            return;
+        };
+        let messages: Vec<RestoreMessage> = dialog
+            .running
+            .iter()
+            .flat_map(|(receiver, _)| receiver.try_iter())
+            .collect();
+        let mut done = None;
+        for message in messages {
+            match message {
+                RestoreMessage::Progress(message) => dialog.message = message,
+                RestoreMessage::Finished(result) => {
+                    dialog.running = None;
+                    match result {
+                        Ok(restored) => {
+                            let platform = dialog.systems.get(dialog.system).map(|system| system.0);
+                            done = Some(format!(
+                                "{} restored. {}",
+                                restored.name,
+                                restored.next_step(platform)
+                            ));
+                        }
+                        Err(error) => dialog.error = Some(error),
+                    }
+                }
+            }
+        }
+        if let Some(message) = done {
+            self.push_log(LogLevel::Info, message.clone());
+            self.status_message = Some(message);
+            self.restore = None;
+            return;
+        }
+
+        let (mut start, mut close) = (false, false);
+        egui::Window::new(format!("Restore {}", dialog.name))
+            .id(egui::Id::new("restore"))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(460.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(context, |ui| {
+                ui.set_max_width(460.0);
+                let idle = dialog.running.is_none();
+                ui.add_enabled_ui(idle, |ui| {
+                    ui.label(field_label(palette, "Version"));
+                    for (index, (platform, _)) in dialog.systems.iter().enumerate() {
+                        ui.radio_value(&mut dialog.system, index, platform.label());
+                    }
+                    ui.add_space(8.0);
+                    ui.label(field_label(palette, "Steam library"));
+                    for (index, library) in dialog.libraries.iter().enumerate() {
+                        ui.radio_value(
+                            &mut dialog.library,
+                            index,
+                            format!(
+                                "{} ({} free)",
+                                library.steamapps.display(),
+                                file_size(library.free)
+                            ),
+                        );
+                    }
+                    if dialog.libraries.is_empty() {
+                        ui.label("No Steam library was found on this computer.");
+                    }
+                    ui.add_space(8.0);
+                    ui.label(field_label(palette, "Password"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.archive_password)
+                            .password(true)
+                            .hint_text("if it is not the one in Settings"),
+                    );
+                });
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Quit Steam first. Every file is checked before anything appears in the \
+                         library, and an installed game is never replaced.",
+                    )
+                    .size(11.5)
+                    .color(palette.muted),
+                );
+                if let Some(error) = &dialog.error {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(error).size(11.5).color(palette.danger));
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if let Some((_, cancel)) = &dialog.running {
+                        ui.spinner();
+                        ui.label(&dialog.message);
+                        if secondary_button(ui, palette, icons::STOP, "Cancel").clicked() {
+                            cancel.cancel();
+                        }
+                        return;
+                    }
+                    let ready = !dialog.libraries.is_empty();
+                    start = primary_button(ui, palette, icons::UPLOAD, "Restore", ready).clicked();
+                    close = secondary_button(ui, palette, icons::X, "Close").clicked();
+                });
+            });
+        if start {
+            self.start_restore();
+        }
+        if close {
+            self.restore = None;
+        }
     }
 
     fn start_archive_check(&mut self, archives: Vec<ArchiveKey>) {
@@ -1862,6 +2063,7 @@ impl SteamPressApp {
         let mut updates = Vec::new();
         let mut ignore = None;
         let mut verify = None;
+        let mut restore = None;
         let verifying = self.archive_check.as_ref().map(|check| check.left);
         let checking = self.library_check.as_ref().map(|check| check.progress);
         let outdated: Vec<GameJob> = self
@@ -1989,6 +2191,13 @@ impl SteamPressApp {
                         {
                             ignore = Some((game.key(), None));
                         }
+                        if self.restore.is_none()
+                            && secondary_button(ui, palette, icons::UPLOAD, "Restore")
+                                .on_hover_text("Put the game back into a Steam library")
+                                .clicked()
+                        {
+                            restore = Some(RestoreDialog::new(game));
+                        }
                         if verifying.is_none()
                             && secondary_button(ui, palette, icons::CHECK, "Verify")
                                 .on_hover_text(
@@ -2115,6 +2324,9 @@ impl SteamPressApp {
         }
         if let Some(archives) = verify {
             self.start_archive_check(archives);
+        }
+        if restore.is_some() {
+            self.restore = restore;
         }
         None
     }
@@ -3145,6 +3357,7 @@ impl SteamPressApp {
         self.poll_platform_lookup();
         self.poll_library();
         self.poll_archive_check();
+        self.restore_dialog(context, &palette);
         self.poll_qr_login();
         self.poll_update(context);
         if !self.update_started {
@@ -3216,6 +3429,10 @@ impl SteamPressApp {
             || self.platform_lookup.is_some()
             || self.library_check.is_some()
             || self.archive_check.is_some()
+            || self
+                .restore
+                .as_ref()
+                .is_some_and(|dialog| dialog.running.is_some())
             || self.update.checking
             || self.update.installing
         {
@@ -3898,6 +4115,7 @@ mod tests {
         app.poll_library();
         assert!(app.library_check.is_none());
 
+        app.restore = Some(RestoreDialog::new(&app.library[0]));
         app.library[0].systems[0].status = ArchiveStatus::Outdated;
         app.tab = Tab::Library;
         let context = egui::Context::default();

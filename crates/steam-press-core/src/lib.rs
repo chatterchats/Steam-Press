@@ -23,6 +23,7 @@ pub mod naming;
 pub mod pack;
 pub mod platform;
 pub mod queue;
+pub mod restore;
 pub mod steam;
 pub mod template;
 pub mod test_support;

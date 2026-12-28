@@ -1,7 +1,7 @@
 use crate::support;
 use crate::{
     Cli, Command, DepotsAction, DiffArgs, ImportArgs, InfoArgs, LibraryAction, LoginArgs, PackArgs,
-    QueueAction, SearchArgs, TemplateAction, WorkshopAction,
+    QueueAction, RestoreArgs, SearchArgs, TemplateAction, WorkshopAction,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -21,6 +21,7 @@ use steam_press_core::queue::{
     load_game_queue, load_workshop_queue, save_game_queue, save_workshop_queue, GameJob,
     WorkshopJob,
 };
+use steam_press_core::restore::{self, SteamLibrary};
 use steam_press_core::template::{self, TemplateData};
 use steam_press_core::tooling;
 use steam_press_core::workshop::WorkshopPacker;
@@ -229,6 +230,7 @@ pub fn dispatch(cli: Cli) -> Result<ExitCode, String> {
         Command::Queue { action } => queue(&cli, action),
         Command::Pack(args) => pack(&cli, args),
         Command::Import(args) => import(&cli, args),
+        Command::Restore(args) => restore_game(&cli, args),
         Command::Library { action } => library(&cli, action),
         Command::Diff(args) => diff(&cli, args),
         Command::Workshop { action } => workshop(&cli, action),
@@ -894,6 +896,136 @@ fn library_json(games: &[LibraryGame]) -> serde_json::Value {
     serde_json::json!({"ok": true, "games": games})
 }
 
+/// Directory and name of an archive given by its path.
+fn archive_file(file: &Path) -> Result<(PathBuf, String), String> {
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let stem = [".part1.rar", ".7z.001", ".rar", ".7z"]
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+        .ok_or("not a .7z or .rar archive")?;
+    let directory = std::path::absolute(file)
+        .map_err(|error| error.to_string())?
+        .parent()
+        .unwrap_or(Path::new("/"))
+        .to_path_buf();
+    Ok((directory, stem.to_string()))
+}
+
+fn restore_game(cli: &Cli, args: &RestoreArgs) -> Result<ExitCode, String> {
+    use std::io::IsTerminal;
+    let (paths, settings) = support::load_settings(cli)?;
+    if restore::steam_running() {
+        return Err("Steam is running; quit it completely, then try again".to_string());
+    }
+    let file = Path::new(&args.target);
+    let mut platform = args.os.map(Platform::from);
+    let (directory, archive) = if file.is_file() {
+        archive_file(file)?
+    } else {
+        let games = library::load(&paths, &settings);
+        let game = games
+            .iter()
+            .find(|game| game.appid == args.target && game.branch == args.branch)
+            .ok_or_else(|| {
+                format!(
+                    "no archive of {} (branch {}) in the library",
+                    args.target, args.branch
+                )
+            })?;
+        let wanted = platform.or(match game.systems.as_slice() {
+            [system] => Some(system.platform),
+            _ => None,
+        });
+        let system = game
+            .systems
+            .iter()
+            .find(|system| Some(system.platform) == wanted)
+            .ok_or_else(|| {
+                let systems: Vec<_> = game
+                    .systems
+                    .iter()
+                    .map(|system| system.platform.key())
+                    .collect();
+                format!("choose the system with --os: {}", systems.join(", "))
+            })?;
+        platform = Some(system.platform);
+        (system.directory.clone(), system.archive.clone())
+    };
+    let library = match &args.library {
+        Some(path) => SteamLibrary::open(path)?,
+        None => {
+            let mut libraries = restore::steam_libraries();
+            match libraries.len() {
+                0 => return Err("no Steam library found; give one with --library".to_string()),
+                1 => libraries.remove(0),
+                _ => {
+                    let list: Vec<_> = libraries
+                        .iter()
+                        .map(|library| format!("  {}", library.steamapps.display()))
+                        .collect();
+                    return Err(format!(
+                        "choose the Steam library with --library:\n{}",
+                        list.join("\n")
+                    ));
+                }
+            }
+        }
+    };
+    if !args.yes {
+        if cli.json || !std::io::stdin().is_terminal() {
+            return Err("confirm with --yes".to_string());
+        }
+        println!("Archive : {archive}");
+        println!(
+            "Library : {} ({:.1} GiB free)",
+            library.steamapps.display(),
+            library.free as f64 / f64::from(1u32 << 30)
+        );
+        let answer = support::prompt("Restore this game? [y/N] ")?;
+        if !matches!(answer.to_lowercase().as_str(), "y" | "yes") {
+            return Err("nothing was restored".to_string());
+        }
+    }
+    let request = restore::Request {
+        settings: &settings,
+        directory: &directory,
+        archive: &archive,
+        password: args.password.as_deref(),
+        appid: (!file.is_file()).then_some(args.target.as_str()),
+        library: &library,
+        install_dir: args.install_dir.as_deref(),
+    };
+    let restored = restore::restore(
+        &request,
+        &steam_press_core::events::CancellationToken::new(),
+        &|message| {
+            if !cli.json {
+                eprintln!("{message}...");
+            }
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    if cli.json {
+        print_json(serde_json::json!({
+            "ok": true,
+            "appId": restored.appid,
+            "name": restored.name,
+            "folder": restored.folder.display().to_string(),
+            "verifiedFiles": restored.files,
+            "registered": restored.registered,
+        }))?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!(
+        "{} restored: {} files in {}",
+        restored.name,
+        restored.files,
+        restored.folder.display()
+    );
+    println!("{}", restored.next_step(platform));
+    Ok(ExitCode::SUCCESS)
+}
+
 fn verify_archives(
     cli: &Cli,
     paths: &config::Paths,
@@ -904,18 +1036,7 @@ fn verify_archives(
 ) -> Result<ExitCode, String> {
     let file = target.map(Path::new).filter(|path| path.is_file());
     let archives: Vec<(PathBuf, String)> = if let Some(file) = file {
-        let name = file.file_name().unwrap_or_default().to_string_lossy();
-        let stem = [".7z", ".rar", ".7z.001", ".part1.rar"]
-            .iter()
-            .rev()
-            .find_map(|suffix| name.strip_suffix(suffix))
-            .ok_or("not a .7z or .rar archive")?;
-        let directory = std::path::absolute(file)
-            .map_err(|error| error.to_string())?
-            .parent()
-            .unwrap_or(Path::new("/"))
-            .to_path_buf();
-        vec![(directory, stem.to_string())]
+        vec![archive_file(file)?]
     } else {
         games
             .iter()

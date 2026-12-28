@@ -24,8 +24,11 @@ All notable changes are documented here. The format follows
   DLC. Turn it off with `--no-dlc` or in Settings.
 - `steam-press library verify`, and "Verify" in the GUI, unpack an archive aside
   and compare every file with the Steam manifests stored inside.
+- `steam-press restore`, and "Restore" in the GUI, put an archived game back into
+  a Steam library. Steam must be closed, every file is verified first, and an
+  installed game is never replaced.
 - The library lists the 7z archives of `steam-clean-backup.sh`, and can verify
-  them.
+  and restore them.
 - Sign-in with a QR code: `steam-press login --qr`, or Settings > Steam account.
   No password is stored; DepotDownloader keeps the token and is selected
   automatically.
