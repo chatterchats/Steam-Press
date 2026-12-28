@@ -23,7 +23,8 @@ All notable changes are documented here. The format follows
 ### Changed
 
 - One release notes file, `<Game>.Build.<build>.<branch>.txt`, describes every
-  system of a build instead of one file per system.
+  system of a build instead of one file per system: one title, and one spoiler
+  with a block per system. It is refreshed even when an archive already exists.
 - The GUI no longer checks for updates or replaces itself.
 - `import` needs a game folder inside a Steam library. It uses the installed
   build, branch and depots instead of the current ones, copies only official

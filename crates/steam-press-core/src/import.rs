@@ -428,7 +428,7 @@ pub fn import_local_with_info(
     };
     template::write_info_files(
         &release,
-        &data,
+        Some(&data),
         options.settings.upload_crew_mode,
         custom_template.as_deref(),
     )

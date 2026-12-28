@@ -99,18 +99,55 @@ fn missing_description() -> &'static str {
     "A description could not be found for this game. Please add this manually."
 }
 
-pub fn render_builtin_rin(data: &TemplateData) -> String {
-    let game = data.display_name();
+/// Contents of the depot spoiler. Several systems each get a titled block; a
+/// single one keeps SuperSteamPacker's layout.
+fn depot_blocks(builds: &[TemplateData]) -> String {
+    if let [build] = builds {
+        return format!("[code=text]{}[/code]", build.depot_list());
+    }
+    let blocks: Vec<String> = builds
+        .iter()
+        .map(|build| {
+            let system = Platform::from_key(&build.os).map_or(&*build.os, |known| known.label());
+            format!(
+                "[color=white][b]{system}[/b][/color]\n[code=text]{}[/code]",
+                build.depot_list()
+            )
+        })
+        .collect();
+    format!("\n{}\n", blocks.join("\n"))
+}
+
+/// Date of the build, which an import may not know.
+fn build_date(builds: &[TemplateData]) -> &str {
+    builds
+        .iter()
+        .map(|build| build.build_datetime.as_str())
+        .find(|date| !date.is_empty())
+        .unwrap_or_default()
+}
+
+/// One post for every packed system of a build.
+pub fn render_builtin_rin(builds: &[TemplateData]) -> String {
+    let Some(data) = builds.first() else {
+        return String::new();
+    };
+    let systems: Vec<String> = builds
+        .iter()
+        .map(|build| format!("[{}]", build.os))
+        .collect();
     format!(
-        "[url=][color=white][b]{game} [{os}] [Branch: {branch}] (Clean Steam Files)[/b][/color][/url]\n\
+        "[url=][color=white][b]{game} {systems} [Branch: {branch}] (Clean Steam Files)[/b][/color][/url]\n\
 [size=85][color=white][b]Version:[/b] [i]{date} [Build {build}][/i][/color][/size]\n\n\
-[spoiler=\"[color=white]Depots & Manifests[/color]\"][code=text]{depots}[/code][/spoiler]\
+[spoiler=\"[color=white]Depots & Manifests[/color]\"]{depots}[/spoiler]{gap}\
 [color=white][b]Uploaded version:[/b] [i]{date} [Build {build}][/i][/color]",
-        os = data.os,
+        game = data.display_name(),
+        systems = systems.join("/"),
         branch = data.branch,
-        date = data.build_datetime,
+        date = build_date(builds),
         build = data.build_id,
-        depots = data.depot_list(),
+        depots = depot_blocks(builds),
+        gap = if builds.len() > 1 { "\n" } else { "" },
     )
 }
 
@@ -149,21 +186,6 @@ pub fn render_builtin_crew(builds: &[TemplateData]) -> String {
             )
         })
         .collect();
-    let depots: Vec<String> = builds
-        .iter()
-        .map(|build| {
-            let system = if several {
-                format!(" - {}", build.os)
-            } else {
-                String::new()
-            };
-            format!(
-                "[spoiler=\"[color=white]Depots & Manifests{system}[/color]\"][code=text]{}[/code][/spoiler]",
-                build.depot_list()
-            )
-        })
-        .collect();
-
     format!(
         "[img]https://steamcdn-a.akamaihd.net/steam/apps/{appid}/header.jpg[/img]\n\n\n\
 [color=red][b]About This Game:[/b][/color]\n\
@@ -176,13 +198,14 @@ pub fn render_builtin_crew(builds: &[TemplateData]) -> String {
 [list][color=yellow][b]Mirror 1[/b][/color]\n\
 {links}[/list]\n\n\n\
 [color=red][b]{game}[/b][/color]\n\
-{depots}\
+[spoiler=\"[color=white]Depots & Manifests[/color]\"]{depots}[/spoiler]{gap}\
 [color=white][b]Uploaded version:[/b] [i]{date} [Build {build}][/i][/color]",
         appid = data.app_id,
         game = game,
         links = links.join("\n"),
-        depots = depots.join("\n"),
-        date = data.build_datetime,
+        depots = depot_blocks(builds),
+        gap = if several { "\n" } else { "" },
+        date = build_date(builds),
         build = data.build_id,
     )
 }
@@ -293,11 +316,12 @@ pub struct Release<'a> {
     pub archive: &'a str,
 }
 
-/// Adds a build to the release notes. One file describes all the systems of a
+/// Adds a build to the release notes, or only renders them again without one,
+/// for example after a template change. One file describes all the systems of a
 /// build that are still in the output directory, packed together or not.
 pub fn write_info_files(
     release: &Release<'_>,
-    data: &TemplateData,
+    data: Option<&TemplateData>,
     upload_crew: bool,
     custom_template: Option<&str>,
 ) -> Result<Vec<PathBuf>, String> {
@@ -311,14 +335,17 @@ pub fn write_info_files(
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default();
     records.retain(|record| {
-        record.archive != release.archive
-            && record.data.app_id == data.app_id
-            && archive::output_exists(release.output_dir, &record.archive)
+        data.is_none_or(|data| {
+            record.archive != release.archive && record.data.app_id == data.app_id
+        }) && archive::output_exists(release.output_dir, &record.archive)
     });
-    records.push(Record {
+    records.extend(data.map(|data| Record {
         archive: release.archive.to_string(),
         data: data.clone(),
-    });
+    }));
+    if records.is_empty() {
+        return Ok(Vec::new());
+    }
     records.sort_by_key(|record| {
         Platform::all()
             .iter()
@@ -328,15 +355,17 @@ pub fn write_info_files(
     fs::write(&records_path, text).map_err(error)?;
 
     let builds: Vec<TemplateData> = records.into_iter().map(|record| record.data).collect();
-    let sections: Vec<String> = builds
-        .iter()
-        .map(|build| match custom_template {
-            Some(template) => render_custom(template, build),
-            None => render_builtin_rin(build),
-        })
-        .collect();
+    let notes = match custom_template {
+        // A custom template describes one system.
+        Some(template) => builds
+            .iter()
+            .map(|build| render_custom(template, build))
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        None => render_builtin_rin(&builds),
+    };
     let main_path = release.output_dir.join(info_file_name(release.stem, false));
-    fs::write(&main_path, sections.join("\n\n")).map_err(error)?;
+    fs::write(&main_path, notes).map_err(error)?;
 
     let mut paths = vec![main_path];
     if upload_crew {
@@ -376,7 +405,7 @@ mod tests {
     #[test]
     fn renders_supersteampacker_template() {
         let data = sample_template_data();
-        let text = render_builtin_rin(&data);
+        let text = render_builtin_rin(&[data]);
         assert!(text.contains("[b]Balatro [Linux64] [Branch: public] (Clean Steam Files)[/b]"));
         assert!(text.contains("[Build 18674832]"));
         assert!(text.contains("2379781 - Balatro [Manifest 4851806656204679952]"));
@@ -412,6 +441,7 @@ mod tests {
     fn one_file_describes_every_packed_system() {
         let dir = crate::test_support::temp_dir("templates");
         let output = dir.join("outputs");
+        let records = dir.join("releases");
         let write = |os: &str, template: Option<&str>| {
             let archive = format!("Balatro.Build.1.{os}.public");
             fs::create_dir_all(output.join(&archive)).unwrap();
@@ -421,11 +451,11 @@ mod tests {
             };
             let release = Release {
                 output_dir: &output,
-                records_dir: &dir.join("releases"),
+                records_dir: &records,
                 stem: "Balatro.Build.1.public",
                 archive: &archive,
             };
-            let paths = write_info_files(&release, &data, true, template).unwrap();
+            let paths = write_info_files(&release, Some(&data), true, template).unwrap();
             assert_eq!(paths.len(), 2);
             assert_eq!(
                 paths[0].file_name().unwrap(),
@@ -442,10 +472,21 @@ mod tests {
         // Packing a system again replaces its section.
         write("Linux64", None);
         let [notes, crew] = write("Win64", None);
-        let position = |text: &str| notes.find(text).unwrap();
-        assert_eq!(notes.matches("(Clean Steam Files)").count(), 3);
-        assert!(position("[Win64]") < position("[Linux64]"));
-        assert!(position("[Linux64]") < position("[Mac]"));
+        let depot = "[code=text]2379781 - Balatro [Manifest 4851806656204679952][/code]";
+        let date = "February 24, 2025 - 18:21:58 UTC [Build 18674832]";
+        assert_eq!(
+            notes,
+            format!(
+                "[url=][color=white][b]Balatro [Win64]/[Linux64]/[Mac] [Branch: public] (Clean Steam Files)[/b][/color][/url]\n\
+[size=85][color=white][b]Version:[/b] [i]{date}[/i][/color][/size]\n\n\
+[spoiler=\"[color=white]Depots & Manifests[/color]\"]\n\
+[color=white][b]Windows x64[/b][/color]\n{depot}\n\
+[color=white][b]Linux x64[/b][/color]\n{depot}\n\
+[color=white][b]Mac[/b][/color]\n{depot}\n\
+[/spoiler]\n\
+[color=white][b]Uploaded version:[/b] [i]{date}[/i][/color]"
+            )
+        );
         assert_eq!(crew.matches("About This Game").count(), 1);
         assert_eq!(crew.matches("uploaded by alice").count(), 3);
 
@@ -453,6 +494,20 @@ mod tests {
         fs::remove_dir_all(output.join("Balatro.Build.1.Mac.public")).unwrap();
         let [notes, _] = write("Win64", Some("<{{os}}>"));
         assert_eq!(notes, "<Win64>\n\n<Linux64>");
+
+        // The notes can be rendered again without packing anything.
+        let release = |stem| Release {
+            output_dir: &output,
+            records_dir: &records,
+            stem,
+            archive: "Balatro.Build.1.Win64.public",
+        };
+        let paths =
+            write_info_files(&release("Balatro.Build.1.public"), None, false, None).unwrap();
+        let notes = fs::read_to_string(&paths[0]).unwrap();
+        assert!(notes.contains("[Win64]/[Linux64] [Branch"));
+        let unknown = write_info_files(&release("Other.Build.1.public"), None, false, None);
+        assert_eq!(unknown, Ok(Vec::new()));
     }
 
     #[test]

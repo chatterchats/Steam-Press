@@ -312,6 +312,26 @@ impl Packer {
         if archive::archive_exists(&output_dir, &stem, self.options.settings.compressor) {
             let output =
                 archive::archive_path(&output_dir, &stem, self.options.settings.compressor);
+            let release = template::Release {
+                output_dir: &output_dir,
+                records_dir: &self.options.paths.releases_dir(),
+                stem: &naming::release_stem(&preflight.name, &preflight.build_id, &job.branch),
+                archive: &stem,
+            };
+            let notes = if self.options.dry_run {
+                Ok(Vec::new())
+            } else {
+                template::write_info_files(
+                    &release,
+                    None,
+                    self.options.settings.upload_crew_mode,
+                    self.custom_template().as_deref(),
+                )
+            };
+            let info_files = notes.unwrap_or_else(|error| {
+                sink.emit(PackEvent::Log(format!("Release info warning: {error}")));
+                Vec::new()
+            });
             sink.emit(PackEvent::Finished {
                 job: label,
                 status: FinishStatus::Skipped,
@@ -322,7 +342,7 @@ impl Packer {
                 status: PackStatus::Skipped,
                 stem,
                 output: Some(output),
-                info_files: Vec::new(),
+                info_files,
                 build_id: preflight.build_id,
                 build_time: preflight.build_time,
                 depots: preflight.depots,
@@ -676,12 +696,6 @@ impl Packer {
             message: "Rendering release information".to_string(),
         });
 
-        let custom_template = self
-            .options
-            .settings
-            .template
-            .as_ref()
-            .and_then(|path| fs::read_to_string(path).ok());
         let (description, website) = preflight
             .store
             .as_ref()
@@ -715,9 +729,9 @@ impl Packer {
         };
         let info_files = match template::write_info_files(
             &release,
-            &data,
+            Some(&data),
             self.options.settings.upload_crew_mode,
-            custom_template.as_deref(),
+            self.custom_template().as_deref(),
         ) {
             Ok(paths) => paths,
             Err(error) => return self.failed(job, &stem, started, &sink, error),
@@ -742,6 +756,11 @@ impl Packer {
             depots,
             duration: started.elapsed(),
         }
+    }
+
+    fn custom_template(&self) -> Option<String> {
+        let path = self.options.settings.template.as_ref()?;
+        fs::read_to_string(path).ok()
     }
 
     fn cancelled(
