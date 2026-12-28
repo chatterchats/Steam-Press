@@ -2,6 +2,7 @@
 
 use crate::compressor::Compressor;
 use crate::credentials::generate_key;
+use crate::downloader::DownloaderKind;
 use crate::ini::Ini;
 use fs2::available_space as fs_available_space;
 use std::fs;
@@ -89,6 +90,11 @@ impl Paths {
         self.data_dir.join("library-checks.json")
     }
 
+    /// Results of the last verification of each archive.
+    pub fn verifications_file(&self) -> PathBuf {
+        self.data_dir.join("verifications.json")
+    }
+
     pub fn templates_dir(&self) -> PathBuf {
         self.config_dir.join("templates")
     }
@@ -105,6 +111,10 @@ pub struct Settings {
     pub uploader: String,
     pub filehost: String,
     pub output_dir: Option<PathBuf>,
+    /// Where games are downloaded and unpacked. See [`Settings::apply`].
+    pub work_dir: Option<PathBuf>,
+    /// Preferred engine, when the account does not decide.
+    pub downloader: Option<DownloaderKind>,
     pub steamcmd_path: Option<PathBuf>,
     pub depotdownloader_path: Option<PathBuf>,
     pub sevenzip_path: Option<PathBuf>,
@@ -132,6 +142,8 @@ impl Default for Settings {
             uploader: String::new(),
             filehost: String::new(),
             output_dir: None,
+            work_dir: None,
+            downloader: None,
             steamcmd_path: None,
             depotdownloader_path: None,
             sevenzip_path: None,
@@ -192,6 +204,8 @@ impl Settings {
         settings.uploader = text(&ini, "rinruusername");
         settings.filehost = text(&ini, "filehost");
         settings.output_dir = optional_path(&ini, "outputdir");
+        settings.work_dir = optional_path(&ini, "workdir");
+        settings.downloader = DownloaderKind::from_setting(&text(&ini, "downloader"));
         settings.steamcmd_path = optional_path(&ini, "steamcmdpath");
         settings.depotdownloader_path = optional_path(&ini, "depotdownloaderpath");
         settings.sevenzip_path = optional_path(&ini, "sevenzippath");
@@ -261,6 +275,7 @@ impl Settings {
 
         for (key, value) in [
             ("outputdir", &self.output_dir),
+            ("workdir", &self.work_dir),
             ("steamcmdpath", &self.steamcmd_path),
             ("depotdownloaderpath", &self.depotdownloader_path),
             ("sevenzippath", &self.sevenzip_path),
@@ -274,6 +289,13 @@ impl Settings {
                 _ => {
                     ini.remove("SSP", key);
                 }
+            }
+        }
+
+        match self.downloader {
+            Some(kind) => ini.set("SSP", "downloader", kind.setting()),
+            None => {
+                ini.remove("SSP", "downloader");
             }
         }
 
@@ -301,8 +323,11 @@ impl Settings {
             .unwrap_or_else(|| paths.output_dir.clone())
     }
 
-    pub fn work_dir<'a>(&self, paths: &'a Paths) -> &'a Path {
-        &paths.work_dir
+    /// Uses the chosen work directory, if any.
+    pub fn apply(&self, paths: &mut Paths) {
+        if let Some(work_dir) = &self.work_dir {
+            paths.work_dir.clone_from(work_dir);
+        }
     }
 }
 
@@ -346,6 +371,18 @@ mod tests {
         assert!(loaded.dark_mode);
         assert_eq!(loaded.archive_password(), "cs.rin.ru");
         assert!(loaded.output_dir(&paths).ends_with("outputs"));
+
+        let mut paths = paths.clone();
+        let chosen = Settings {
+            work_dir: Some("/games/work dir".into()),
+            downloader: Some(DownloaderKind::DepotDownloader),
+            ..Default::default()
+        };
+        chosen.save(&paths).unwrap();
+        let loaded = Settings::load(&paths);
+        assert_eq!(loaded.downloader, chosen.downloader);
+        loaded.apply(&mut paths);
+        assert_eq!(paths.work_dir, Path::new("/games/work dir"));
     }
 
     #[test]

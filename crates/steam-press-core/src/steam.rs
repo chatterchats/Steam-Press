@@ -217,6 +217,20 @@ pub(crate) fn fetch_dlc(appid: &str) -> Result<Value, StateError> {
     Ok(app)
 }
 
+/// Manifest of every depot of an app in a branch, or in the public one.
+pub(crate) fn depot_manifests(app: &Value, branch: &str) -> BTreeMap<String, String> {
+    let depots = app.get("depots").and_then(Value::as_object);
+    depots
+        .into_iter()
+        .flatten()
+        .filter_map(|(depot_id, depot)| {
+            let manifests = depot.get("manifests")?;
+            let manifest = manifests.get(branch).or_else(|| manifests.get("public"))?;
+            Some((depot_id.clone(), number_or_string(manifest.get("gid")?)?))
+        })
+        .collect()
+}
+
 /// Splits an `oslist` value.
 fn systems(value: Option<&Value>) -> Vec<String> {
     value

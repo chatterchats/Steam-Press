@@ -369,7 +369,7 @@ fn merge(
     extra.restore_links(&root).map_err(io)?;
     extra.verify(&root, cancel).map_err(|error| match error {
         VerifyError::Cancelled => Status::Failed("cancelled".to_string()),
-        VerifyError::Failed(message) => Status::Failed(message),
+        VerifyError::Failed(message) | VerifyError::Unavailable(message) => Status::Failed(message),
     })?;
 
     // Look for conflicts before touching the game.

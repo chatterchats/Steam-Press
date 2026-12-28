@@ -722,10 +722,12 @@ fn pack(cli: &Cli, args: &PackArgs) -> Result<ExitCode, String> {
         return Err("no jobs: provide --appid or --queue".to_string());
     }
 
+    let downloader_kind =
+        support::engine(&credentials, &settings, args.downloader.map(Into::into))?;
     let options = PackOptions {
         settings,
         paths,
-        downloader_kind: credentials.engine(args.downloader.map(Into::into))?,
+        downloader_kind,
         dry_run: args.dry_run,
         fresh: args.fresh,
         credentials,
@@ -878,6 +880,11 @@ fn library_json(games: &[LibraryGame]) -> serde_json::Value {
                         "size": system.size,
                         "status": system.status.key(),
                         "fromScript": system.from_script,
+                        "verifiedAt": system.verification.as_ref().map(|known| known.verified_at),
+                        "verificationError": system
+                            .verification
+                            .as_ref()
+                            .and_then(|known| known.result.as_ref().err()),
                     })
                 })
                 .collect();
@@ -1053,11 +1060,10 @@ fn verify_archives(
         if !cli.json {
             eprintln!("Checking {archive}...");
         }
-        let result = steam_press_core::check::verify_archive(
+        let result = steam_press_core::check::verify_and_remember(
             settings,
-            &paths.work_dir,
-            directory,
-            archive,
+            paths,
+            &(directory.clone(), archive.clone()),
             password,
             &steam_press_core::events::CancellationToken::new(),
         );
@@ -1089,6 +1095,16 @@ fn verify_archives(
     } else {
         ExitCode::from(1)
     })
+}
+
+fn local_date(seconds: i64) -> String {
+    chrono::DateTime::from_timestamp(seconds, 0)
+        .map(|date| {
+            date.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d")
+                .to_string()
+        })
+        .unwrap_or_default()
 }
 
 fn library(cli: &Cli, action: &LibraryAction) -> Result<ExitCode, String> {
@@ -1129,7 +1145,7 @@ fn library(cli: &Cli, action: &LibraryAction) -> Result<ExitCode, String> {
         println!("{} ({}, {}{latest})", game.name, game.appid, game.branch);
         for system in &game.systems {
             println!(
-                "  {:<12} build {:<10} {}{}",
+                "  {:<12} build {:<10} {}{}{}",
                 system.platform.label(),
                 if system.build_id.is_empty() {
                     "unknown"
@@ -1137,6 +1153,17 @@ fn library(cli: &Cli, action: &LibraryAction) -> Result<ExitCode, String> {
                     &system.build_id
                 },
                 system.status.label(),
+                match &system.verification {
+                    Some(known) => {
+                        let result = if known.result.is_ok() {
+                            "verified"
+                        } else {
+                            "FAILED verification"
+                        };
+                        format!(", {result} {}", local_date(known.verified_at))
+                    }
+                    None => String::new(),
+                },
                 if system.from_script {
                     " (steam-clean-backup.sh)"
                 } else {
@@ -1324,10 +1351,12 @@ fn workshop(cli: &Cli, action: &WorkshopAction) -> Result<ExitCode, String> {
                 return Err("no items: provide --queue".to_string());
             }
 
+            let downloader_kind =
+                support::engine(&credentials, &settings, downloader.map(Into::into))?;
             let options = PackOptions {
                 settings,
                 paths,
-                downloader_kind: credentials.engine(downloader.map(Into::into))?,
+                downloader_kind,
                 dry_run: false,
                 fresh: false,
                 credentials,
