@@ -99,6 +99,8 @@ steam-press login
 
 # Or scan a QR code with the Steam mobile app; downloads then use DepotDownloader.
 steam-press login --qr
+# Only for games whose builds Steam does not publish.
+steam-press login --steamcmd
 
 # Find a game by name (add --json for scripts).
 steam-press search "half-life"
@@ -170,7 +172,7 @@ history entries can open their output folder or be queued again.
 
 - Config: `$XDG_CONFIG_HOME/steam-press/` (`settings.ini`, `depots.ini`, queues, templates).
 - Data: `$XDG_DATA_HOME/steam-press/`.
-- Work directory: `~/SteamPress/`, output in
+- Work directory: `~/SteamPress/`, or the one chosen in Settings (`workdir`); output in
   `~/SteamPress/Completed/<Game>-<appid>/`.
 - `STEAM_PRESS_HOME` overrides the whole layout.
 

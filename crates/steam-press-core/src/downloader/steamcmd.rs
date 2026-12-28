@@ -237,14 +237,18 @@ impl Downloader for SteamCmd {
 pub struct Lookup {
     binary: Option<PathBuf>,
     username: Option<String>,
+    /// SteamCMD shares its data with the Steam client otherwise, and the client
+    /// erases the sign-in of SteamCMD whenever it starts.
+    home: PathBuf,
 }
 
 impl Lookup {
-    pub fn new(settings: &Settings, credentials: &super::Credentials) -> Self {
+    pub fn new(paths: &Paths, settings: &Settings, credentials: &super::Credentials) -> Self {
         Self {
             binary: settings.steamcmd_path.clone(),
             username: (!credentials.is_anonymous())
                 .then(|| credentials.username.trim().to_string()),
+            home: paths.steamcmd_home(),
         }
     }
 
@@ -256,42 +260,93 @@ impl Lookup {
             username: username.unwrap_or_default(),
             ..Default::default()
         };
-        Self::new(settings, &credentials)
+        Self::new(paths, settings, &credentials)
     }
+
+    /// Prepares SteamCMD with its own home directory.
+    fn command(&self) -> Result<(Command, &str), String> {
+        let username = self
+            .username
+            .as_deref()
+            .ok_or("it needs a Steam account; sign in first")?;
+        if username.starts_with(['+', '-', '@']) || username.contains(char::is_whitespace) {
+            return Err(format!("invalid username {username:?}"));
+        }
+        let binary = SteamCmd::new(self.binary.clone())
+            .locate()
+            .map_err(|error| error.to_string())?;
+        prepare_home(&self.home).map_err(|error| format!("{}: {error}", self.home.display()))?;
+        let mut command = Command::new(binary);
+        command.env("HOME", &self.home).current_dir(&self.home);
+        Ok((command, username))
+    }
+
+    /// Lets SteamCMD ask for the password and the Steam Guard code in the
+    /// terminal, and remember them. Returns the account.
+    pub fn sign_in(&self) -> Result<String, String> {
+        let (mut command, username) = self.command()?;
+        command
+            .args(["+login", username, "+quit"])
+            .status()
+            .map_err(|error| error.to_string())?;
+        // Its exit code does not tell whether it worked.
+        let (mut command, _) = self.command()?;
+        command.args(["+@NoPromptForPassword", "1", "+login", username, "+quit"]);
+        let output = run_streaming(command, &CancellationToken::new(), &EventSink::noop())
+            .map_err(|error| error.to_string())?;
+        if output.code != 0 || is_signed_out(&output.output) {
+            return Err("SteamCMD did not sign in".to_string());
+        }
+        Ok(username.to_string())
+    }
+}
+
+/// Creates the private home directory: it will hold a sign-in.
+fn prepare_home(home: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(home)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        fs::set_permissions(home, fs::Permissions::from_mode(0o700))?;
+        // Launchers often look for the program itself in the home directory.
+        let program = Path::new(".local/share/steamcmd");
+        let link = home.join(program);
+        if let Some(real) = std::env::var_os("HOME").map(|home| Path::new(&home).join(program)) {
+            if real.is_dir() && fs::symlink_metadata(&link).is_err() {
+                fs::create_dir_all(home.join(".local/share"))?;
+                symlink(real, link)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_signed_out(output: &str) -> bool {
+    output.contains("Cached credentials not found") || output.contains("FAILED (")
 }
 
 /// Metadata of an app as SteamCMD sees it, in the layout of the public service.
 /// Only an account sees more than that service, and SteamCMD must remember its
-/// sign-in: nobody may be there to answer. An anonymous run is useless, and
-/// would replace what the Steam client keeps in the cache they share.
+/// sign-in: nobody may be there to answer.
 pub fn app_info(lookup: &Lookup, appid: &str) -> Result<serde_json::Value, String> {
     if appid.parse::<u64>().is_err() {
         return Err(format!("invalid App ID {appid}"));
     }
-    let username = lookup
-        .username
-        .as_deref()
-        .ok_or("it needs a Steam account; sign in first")?;
-    if username.starts_with(['+', '-', '@']) || username.contains(char::is_whitespace) {
-        return Err(format!("invalid username {username:?}"));
-    }
-    let binary = SteamCmd::new(lookup.binary.clone())
-        .locate()
-        .map_err(|error| error.to_string())?;
     let mut result = Err(String::new());
     // The first answer can come before Steam sent the metadata.
     for _ in 0..2 {
-        let mut command = Command::new(&binary);
+        let (mut command, username) = lookup.command()?;
         command
             .args(["+@NoPromptForPassword", "1", "+login", username])
             .args(["+app_info_update", "1"])
             .args(["+app_info_print", appid, "+quit"]);
         let output = run_streaming(command, &CancellationToken::new(), &EventSink::noop())
             .map_err(|error| error.to_string())?;
-        if output.output.contains("Cached credentials not found") {
-            return Err(format!(
-                "it is not signed in; run `steamcmd +login {username} +quit` once in a terminal"
-            ));
+        if is_signed_out(&output.output) {
+            return Err(
+                "it is not signed in; run `steam-press login --steamcmd` once in a terminal"
+                    .to_string(),
+            );
         }
         result = parse_app_info_output(appid, &output.output);
         if result.is_ok() {
@@ -643,16 +698,48 @@ mod tests {
     use crate::platform::Platform;
     use crate::queue::GameJob;
 
+    #[cfg(unix)]
+    #[test]
+    fn lookups_have_a_private_home() {
+        use std::os::unix::fs::PermissionsExt;
+        let paths = Paths::under(crate::test_support::temp_dir("lookup-home"));
+        let binary = paths.data_dir.join("fake-steamcmd.sh");
+        fs::create_dir_all(&paths.data_dir).unwrap();
+        let script = "#!/bin/sh\necho \"$HOME\" > \"$HOME/seen\"\n\
+                      echo 'FAILED (No cached credentials)'\n";
+        fs::write(&binary, script).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        let settings = Settings {
+            steamcmd_path: Some(binary),
+            ..Default::default()
+        };
+        let credentials = Credentials {
+            username: "alice".into(),
+            ..Default::default()
+        };
+        let error = app_info(&Lookup::new(&paths, &settings, &credentials), "10").unwrap_err();
+        assert!(error.contains("login --steamcmd"), "{error}");
+        let home = paths.steamcmd_home();
+        let seen = fs::read_to_string(home.join("seen")).unwrap();
+        assert_eq!(seen.trim(), home.to_string_lossy());
+        let mode = fs::metadata(&home).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
     #[test]
     fn app_info_needs_a_remembered_account() {
         let settings = Settings::default();
-        let error = app_info(&Lookup::new(&settings, &Credentials::anonymous()), "10");
+        let paths = Paths::under(crate::test_support::temp_dir("lookup"));
+        let error = app_info(
+            &Lookup::new(&paths, &settings, &Credentials::anonymous()),
+            "10",
+        );
         assert!(error.unwrap_err().contains("sign in first"));
         let credentials = Credentials {
             username: "+quit".into(),
             ..Default::default()
         };
-        let error = app_info(&Lookup::new(&settings, &credentials), "10");
+        let error = app_info(&Lookup::new(&paths, &settings, &credentials), "10");
         assert!(error.unwrap_err().contains("invalid username"));
     }
 
@@ -770,6 +857,7 @@ mod tests {
         assert_eq!(read_written(&log, &snapshot), "rotated\n");
     }
 
+    #[cfg(unix)]
     #[test]
     fn passes_the_steam_guard_code_to_the_script() {
         use std::os::unix::fs::PermissionsExt;

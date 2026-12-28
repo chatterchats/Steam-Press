@@ -13,7 +13,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use steam_press_core::check;
+use steam_press_core::check::{self, ArchiveKey};
 use steam_press_core::compressor::Compressor;
 use steam_press_core::config::{Paths, Settings};
 use steam_press_core::credentials::{CredentialStore, SavedCredentials};
@@ -157,8 +157,12 @@ enum RestoreMessage {
     Finished(Result<Restored, String>),
 }
 
-/// Directory and name of an archive.
-type ArchiveKey = (PathBuf, String);
+/// Settings a folder can be picked for.
+#[derive(Clone, Copy)]
+enum FolderSetting {
+    Output,
+    Work,
+}
 
 struct PlatformLookup {
     form: GameForm,
@@ -208,7 +212,6 @@ enum UiAction {
     StartQrLogin,
     CancelQrLogin,
     SyncDepots,
-    OpenOutput,
     ImportGames,
     ExportGames,
     ImportWorkshop,
@@ -339,7 +342,8 @@ pub struct SteamPressApp {
     library_check: Option<LibraryCheck>,
     archive_check: Option<ArchiveCheck>,
     restore: Option<RestoreDialog>,
-    archive_results: HashMap<ArchiveKey, Result<usize, String>>,
+    /// What went wrong since the start, even when no result could be saved.
+    archive_errors: HashMap<ArchiveKey, String>,
     /// For the archives that do not use the one of the settings. Never saved.
     archive_password: String,
     /// Off in tests, which must not use the network.
@@ -353,7 +357,12 @@ pub struct SteamPressApp {
     depot_notice: Option<String>,
     queue_io_path: String,
     workshop_io_path: String,
+    /// Settings as they are on disk.
+    saved_settings: Settings,
+    default_work_dir: PathBuf,
+    folder_pick: Option<(FolderSetting, Receiver<Option<PathBuf>>)>,
     output_dir_text: String,
+    work_dir_text: String,
     steamcmd_text: String,
     depotdownloader_text: String,
     sevenzip_text: String,
@@ -445,16 +454,16 @@ impl SteamPressApp {
     }
 
     fn assemble(
-        paths: Paths,
+        mut paths: Paths,
         settings: Settings,
         depot_names: DepotNames,
         login: LoginForm,
     ) -> Self {
-        let output_dir_text = settings
-            .output_dir
-            .as_ref()
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let default_work_dir = paths.work_dir.clone();
+        let saved_settings = settings.clone();
+        settings.apply(&mut paths);
+        let output_dir_text = path_text(settings.output_dir.as_ref());
+        let work_dir_text = path_text(settings.work_dir.as_ref());
         let steamcmd_text = path_text(settings.steamcmd_path.as_ref());
         let depotdownloader_text = path_text(settings.depotdownloader_path.as_ref());
         let sevenzip_text = path_text(settings.sevenzip_path.as_ref());
@@ -482,12 +491,12 @@ impl SteamPressApp {
             queue_io_path: queue_file.to_string_lossy().into_owned(),
             workshop_io_path: workshop_file.to_string_lossy().into_owned(),
             paths,
-            settings,
             downloader_kind: if login.uses_qr() {
                 DownloaderKind::DepotDownloader
             } else {
-                DownloaderKind::SteamCmd
+                settings.downloader.unwrap_or_default()
             },
+            settings,
             tab: Tab::Pack,
             game_queue,
             workshop_queue,
@@ -509,7 +518,7 @@ impl SteamPressApp {
             library_check: None,
             archive_check: None,
             restore: None,
-            archive_results: HashMap::new(),
+            archive_errors: HashMap::new(),
             archive_password: String::new(),
             library_auto: true,
             update: UpdateState::default(),
@@ -519,7 +528,11 @@ impl SteamPressApp {
             depot_names,
             depot_search: String::new(),
             depot_notice: None,
+            saved_settings,
+            default_work_dir,
+            folder_pick: None,
             output_dir_text,
+            work_dir_text,
             steamcmd_text,
             depotdownloader_text,
             sevenzip_text,
@@ -762,22 +775,16 @@ impl SteamPressApp {
         }
         let (sender, receiver) = mpsc::channel();
         let cancel = CancellationToken::new();
-        let (settings, work_dir) = (self.settings.clone(), self.paths.work_dir.clone());
+        let (settings, paths) = (self.settings.clone(), self.paths.clone());
         let (password, token) = (self.archive_password.clone(), cancel.clone());
         let left = archives.len();
         for archive in &archives {
-            self.archive_results.remove(archive);
+            self.archive_errors.remove(archive);
         }
         std::thread::spawn(move || {
             for key in archives {
-                let result = check::verify_archive(
-                    &settings,
-                    &work_dir,
-                    &key.0,
-                    &key.1,
-                    Some(&password),
-                    &token,
-                );
+                let result =
+                    check::verify_and_remember(&settings, &paths, &key, Some(&password), &token);
                 if token.is_cancelled() {
                     break;
                 }
@@ -795,17 +802,26 @@ impl SteamPressApp {
         let Some(check) = &mut self.archive_check else {
             return;
         };
-        loop {
+        let mut received = false;
+        let finished = loop {
             match check.receiver.try_recv() {
                 Ok((key, result)) => {
+                    received = true;
                     check.left = check.left.saturating_sub(1);
-                    self.archive_results.insert(key, result);
+                    if let Err(error) = result {
+                        self.archive_errors.insert(key, error);
+                    }
                 }
-                Err(mpsc::TryRecvError::Empty) => return,
-                Err(mpsc::TryRecvError::Disconnected) => break,
+                Err(mpsc::TryRecvError::Empty) => break false,
+                Err(mpsc::TryRecvError::Disconnected) => break true,
             }
+        };
+        if finished {
+            self.archive_check = None;
         }
-        self.archive_check = None;
+        if received {
+            self.reload_library();
+        }
     }
 
     /// Starts the daily check when it is time, and follows a running one.
@@ -840,7 +856,13 @@ impl SteamPressApp {
             Err(error) if manual => self.error = Some(format!("Update check: {error}")),
             Err(error) => self.push_log(LogLevel::Warning, format!("Update check: {error}")),
             Ok(()) if manual || updates > 0 => {
+                let dlc = self
+                    .library
+                    .iter()
+                    .flat_map(|game| &game.systems)
+                    .any(|system| system.status == ArchiveStatus::DlcOutdated);
                 self.status_message = Some(match updates {
+                    0 if dlc => "Only DLC have updates; see the library.".to_string(),
                     0 => "Every archive is up to date.".to_string(),
                     1 => "1 archived game has an update.".to_string(),
                     count => format!("{count} archived games have an update."),
@@ -1431,23 +1453,139 @@ impl SteamPressApp {
         }
     }
 
+    /// Settings with the edits that are not saved yet.
+    fn edited_settings(&self) -> Settings {
+        let kind = self.downloader_kind;
+        let custom = self.custom_options_text.trim();
+        Settings {
+            output_dir: path_or_none(&self.output_dir_text),
+            work_dir: path_or_none(&self.work_dir_text),
+            steamcmd_path: path_or_none(&self.steamcmd_text),
+            depotdownloader_path: path_or_none(&self.depotdownloader_text),
+            sevenzip_path: path_or_none(&self.sevenzip_text),
+            rar_path: path_or_none(&self.rar_text),
+            template: path_or_none(&self.template_text),
+            custom_compress_options: (!custom.is_empty()).then(|| custom.to_string()),
+            // A QR sign-in decides by itself; it is not a preference.
+            downloader: if self.login.uses_qr()
+                || kind == self.saved_settings.downloader.unwrap_or_default()
+            {
+                self.saved_settings.downloader
+            } else {
+                Some(kind)
+            },
+            ..self.settings.clone()
+        }
+    }
+
+    fn has_unsaved_settings(&self) -> bool {
+        self.edited_settings() != self.saved_settings
+    }
+
+    fn store_settings(&mut self) -> std::io::Result<()> {
+        self.settings.save(&self.paths)?;
+        self.saved_settings = self.settings.clone();
+        Ok(())
+    }
+
+    /// Saves a choice made outside the Settings page, and nothing else.
+    fn store_choice(&mut self, change: impl FnOnce(&mut Settings)) {
+        change(&mut self.saved_settings);
+        if let Err(error) = self.saved_settings.save(&self.paths) {
+            self.error = Some(format!("Settings: {error}"));
+        }
+    }
+
     fn save_settings(&mut self) {
-        self.settings.output_dir = path_or_none(&self.output_dir_text);
-        self.settings.steamcmd_path = path_or_none(&self.steamcmd_text);
-        self.settings.depotdownloader_path = path_or_none(&self.depotdownloader_text);
-        self.settings.sevenzip_path = path_or_none(&self.sevenzip_text);
-        self.settings.rar_path = path_or_none(&self.rar_text);
-        self.settings.template = path_or_none(&self.template_text);
-        self.settings.custom_compress_options = if self.custom_options_text.trim().is_empty() {
-            None
-        } else {
-            Some(self.custom_options_text.trim().to_string())
-        };
+        let edited = self.edited_settings();
+        for (name, folder) in [
+            ("Output directory", &edited.output_dir),
+            ("Work directory", &edited.work_dir),
+        ] {
+            let Some(folder) = folder else { continue };
+            let problem = if folder.is_absolute() {
+                std::fs::create_dir_all(folder)
+                    .err()
+                    .map(|error| error.to_string())
+            } else {
+                Some("give the full path".to_string())
+            };
+            if let Some(problem) = problem {
+                self.error = Some(format!("{name} {}: {problem}", folder.display()));
+                return;
+            }
+        }
+        self.settings = edited;
         self.settings.ensure_key();
-        match self.settings.save(&self.paths) {
+        self.paths.work_dir.clone_from(&self.default_work_dir);
+        self.settings.apply(&mut self.paths);
+        match self.store_settings() {
             Ok(()) => self.status_message = Some("Settings saved.".to_string()),
             Err(error) => self.error = Some(format!("Settings: {error}")),
         }
+        self.reload_library();
+    }
+
+    fn discard_settings(&mut self) {
+        let saved = self.saved_settings.clone();
+        self.output_dir_text = path_text(saved.output_dir.as_ref());
+        self.work_dir_text = path_text(saved.work_dir.as_ref());
+        self.steamcmd_text = path_text(saved.steamcmd_path.as_ref());
+        self.depotdownloader_text = path_text(saved.depotdownloader_path.as_ref());
+        self.sevenzip_text = path_text(saved.sevenzip_path.as_ref());
+        self.rar_text = path_text(saved.rar_path.as_ref());
+        self.template_text = path_text(saved.template.as_ref());
+        self.custom_options_text = saved.custom_compress_options.clone().unwrap_or_default();
+        if !self.login.uses_qr() {
+            self.downloader_kind = saved.downloader.unwrap_or_default();
+        }
+        self.settings = saved;
+    }
+
+    fn pick_folder(&mut self, setting: FolderSetting) {
+        if self.folder_pick.is_some() {
+            return;
+        }
+        let current = match setting {
+            FolderSetting::Output => {
+                path_or_none(&self.output_dir_text).unwrap_or_else(|| self.output_dir())
+            }
+            FolderSetting::Work => {
+                path_or_none(&self.work_dir_text).unwrap_or_else(|| self.default_work_dir.clone())
+            }
+        };
+        let (sender, receiver) = mpsc::channel();
+        let pick = move || {
+            let dialog = rfd::FileDialog::new().set_directory(current);
+            let _ = sender.send(dialog.pick_folder());
+        };
+        // macOS only shows dialogs from the main thread. Elsewhere, waiting
+        // there would freeze the window.
+        if cfg!(target_os = "macos") {
+            pick();
+        } else {
+            std::thread::spawn(pick);
+        }
+        self.folder_pick = Some((setting, receiver));
+    }
+
+    fn poll_folder_pick(&mut self) {
+        let Some((setting, receiver)) = &self.folder_pick else {
+            return;
+        };
+        let picked = match receiver.try_recv() {
+            Ok(picked) => picked,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => None,
+        };
+        if let Some(folder) = picked {
+            let text = folder.to_string_lossy().into_owned();
+            match setting {
+                FolderSetting::Output => self.output_dir_text = text,
+                FolderSetting::Work => self.work_dir_text = text,
+            }
+        }
+        self.folder_pick = None;
     }
 
     fn save_login(&mut self) {
@@ -1457,7 +1595,7 @@ impl SteamPressApp {
             return;
         }
         self.settings.ensure_key();
-        if let Err(error) = self.settings.save(&self.paths) {
+        if let Err(error) = self.store_settings() {
             self.error = Some(format!("Settings: {error}"));
             return;
         }
@@ -1642,11 +1780,6 @@ impl SteamPressApp {
             UiAction::StartQrLogin => self.start_qr_login(),
             UiAction::CancelQrLogin => self.qr_login = None,
             UiAction::SyncDepots => self.sync_depots(),
-            UiAction::OpenOutput => {
-                let output = self.output_dir();
-                let _ = std::fs::create_dir_all(&output);
-                let _ = tooling::open_folder(&output);
-            }
             UiAction::ImportGames => self.import_games(),
             UiAction::ExportGames => self.export_games(),
             UiAction::ImportWorkshop => self.import_workshop(),
@@ -1778,7 +1911,11 @@ impl SteamPressApp {
                         Tab::Settings,
                         icons::SETTINGS,
                         "Settings",
-                        "Tools and paths",
+                        if self.has_unsaved_settings() {
+                            "Unsaved changes"
+                        } else {
+                            "Tools and paths"
+                        },
                     ),
                 ];
                 for (tab, icon, label, hint) in items {
@@ -1836,6 +1973,8 @@ impl SteamPressApp {
                                 .clicked()
                                 {
                                     self.settings.dark_mode = !self.settings.dark_mode;
+                                    let dark = self.settings.dark_mode;
+                                    self.store_choice(|settings| settings.dark_mode = dark);
                                 }
                             });
                             if let Some(update) =
@@ -2100,6 +2239,26 @@ impl SteamPressApp {
                 {
                     check = Some(self.library.iter().map(LibraryGame::key).collect());
                 }
+                let due: Vec<ArchiveKey> = self
+                    .library
+                    .iter()
+                    .flat_map(|game| &game.systems)
+                    .filter(|system| system.verification_due)
+                    .map(|system| (system.directory.clone(), system.archive.clone()))
+                    .collect();
+                if verifying.is_none()
+                    && !due.is_empty()
+                    && secondary_button(
+                        ui,
+                        palette,
+                        icons::CHECK,
+                        &format!("Verify old archives ({})", due.len()),
+                    )
+                    .on_hover_text("Those neither packed nor verified in the last 90 days")
+                    .clicked()
+                {
+                    verify = Some(due);
+                }
                 if let Some(left) = verifying {
                     if secondary_button(ui, palette, icons::X, "Stop verifying").clicked() {
                         if let Some(check) = &self.archive_check {
@@ -2129,16 +2288,14 @@ impl SteamPressApp {
                 .on_hover_text("While Steam Press is open")
                 .changed()
             {
-                if let Err(error) = self.settings.save(&self.paths) {
-                    self.error = Some(format!("Settings: {error}"));
-                }
+                let check = self.settings.check_library;
+                self.store_choice(|settings| settings.check_library = check);
             }
         });
-        let other_password = self.archive_results.values().any(|result| {
-            result
-                .as_ref()
-                .is_err_and(|error| error == check::WRONG_PASSWORD)
-        });
+        let other_password = self
+            .archive_errors
+            .values()
+            .any(|error| error == check::WRONG_PASSWORD);
         if other_password || self.library.iter().any(LibraryGame::has_script_archive) {
             ui.horizontal(|ui| {
                 ui.label(field_label(palette, "Password to verify archives"));
@@ -2255,7 +2412,9 @@ impl SteamPressApp {
                                 ArchiveStatus::Current | ArchiveStatus::SameFiles => {
                                     palette.success
                                 }
-                                ArchiveStatus::Outdated => palette.warning,
+                                ArchiveStatus::Outdated | ArchiveStatus::DlcOutdated => {
+                                    palette.warning
+                                }
                             };
                             let cell = |text: String, color| {
                                 egui::RichText::new(text).size(11.5).color(color)
@@ -2268,23 +2427,31 @@ impl SteamPressApp {
                             };
                             ui.label(cell(build, palette.muted));
                             ui.label(cell(file_size(system.size), palette.muted));
-                            ui.label(cell(system.status.label().to_string(), color));
+                            let status = ui.label(cell(system.status.label().to_string(), color));
+                            if system.status == ArchiveStatus::DlcOutdated {
+                                status.on_hover_text(
+                                    "The game itself did not change, so a new archive would have the same name. \
+                                     Move or delete this one, then pack the game again.",
+                                );
+                            }
                             let key = (system.directory.clone(), system.archive.clone());
-                            match self.archive_results.get(&key) {
-                                Some(Ok(files)) => {
-                                    ui.label(cell(
-                                        format!("{files} files verified"),
-                                        palette.success,
-                                    ));
-                                }
-                                Some(Err(error)) => {
-                                    let first = error.lines().next().unwrap_or_default();
-                                    ui.label(cell(first.to_string(), palette.danger))
-                                        .on_hover_text(error);
-                                }
-                                None => {
-                                    ui.label("");
-                                }
+                            let known = system.verification.as_ref();
+                            let date = known.map_or(String::new(), |known| {
+                                local_time(known.verified_at)
+                            });
+                            let failure = self
+                                .archive_errors
+                                .get(&key)
+                                .or(known.and_then(|known| known.result.as_ref().err()));
+                            if let Some(error) = failure {
+                                let first = error.lines().next().unwrap_or_default();
+                                ui.label(cell(format!("Not verified: {first}"), palette.danger))
+                                    .on_hover_text(format!("{error}\n{date}"));
+                            } else if let Some(Ok(files)) = known.map(|known| &known.result) {
+                                ui.label(cell(format!("Verified {date}"), palette.success))
+                                    .on_hover_text(format!("{files} files match Steam's manifests"));
+                            } else {
+                                ui.label("");
                             }
                             let origin = if system.from_script {
                                 "steam-clean-backup.sh"
@@ -2966,6 +3133,9 @@ impl SteamPressApp {
 
     fn settings_page(&mut self, ui: &mut egui::Ui, palette: &Palette) -> Option<UiAction> {
         let mut action = None;
+        let unsaved = self.has_unsaved_settings();
+        let mut discard = false;
+        let mut pick = None;
         let mut check_update = false;
         let mut install_update = false;
         ui.horizontal(|ui| {
@@ -2978,8 +3148,16 @@ impl SteamPressApp {
                 );
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if primary_button(ui, palette, icons::SAVE, "Save settings", true).clicked() {
+                if primary_button(ui, palette, icons::SAVE, "Save settings", unsaved).clicked() {
                     action = Some(UiAction::SaveSettings);
+                }
+                if unsaved {
+                    discard = secondary_button(ui, palette, icons::X, "Discard").clicked();
+                    ui.label(
+                        egui::RichText::new("Unsaved changes")
+                            .size(12.0)
+                            .color(palette.warning),
+                    );
                 }
             });
         });
@@ -3058,15 +3236,43 @@ impl SteamPressApp {
                     "Leave a field empty to use PATH discovery.",
                 );
                 ui.add_space(12.0);
-                ui.label(field_label(palette, "Output directory"));
-                ui.horizontal(|ui| {
+                let default_output = self.paths.output_dir.display().to_string();
+                let default_work = self.default_work_dir.display().to_string();
+                for (label, help, text, default, setting) in [
+                    (
+                        "Output directory",
+                        "Where the archives go",
+                        &mut self.output_dir_text,
+                        default_output,
+                        FolderSetting::Output,
+                    ),
+                    (
+                        "Work directory",
+                        "Where games are downloaded and unpacked. Needs room for a whole game.",
+                        &mut self.work_dir_text,
+                        default_work,
+                        FolderSetting::Work,
+                    ),
+                ] {
+                    ui.label(field_label(palette, label)).on_hover_text(help);
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.output_dir_text).desired_width(300.0),
+                        egui::TextEdit::singleline(text)
+                            .hint_text(default.as_str())
+                            .desired_width(f32::INFINITY),
                     );
-                    if secondary_button(ui, palette, icons::FOLDER, "Open").clicked() {
-                        action = Some(UiAction::OpenOutput);
-                    }
-                });
+                    ui.horizontal(|ui| {
+                        if small_labeled_button(ui, palette, icons::SEARCH, "Browse").clicked() {
+                            pick = Some(setting);
+                        }
+                        if small_labeled_button(ui, palette, icons::FOLDER, "Open").clicked() {
+                            let folder = path_or_none(text).unwrap_or_else(|| default.into());
+                            if let Err(error) = tooling::open_folder(&folder) {
+                                self.error = Some(format!("{}: {error}", folder.display()));
+                            }
+                        }
+                    });
+                    ui.add_space(10.0);
+                }
                 ui.add_space(10.0);
                 ui.label(field_label(palette, "SteamCMD"));
                 ui.add(
@@ -3333,6 +3539,12 @@ impl SteamPressApp {
             self.start_update_install(ui.ctx());
         }
 
+        if discard {
+            self.discard_settings();
+        }
+        if let Some(setting) = pick {
+            self.pick_folder(setting);
+        }
         action
     }
 
@@ -3357,6 +3569,7 @@ impl SteamPressApp {
         self.poll_platform_lookup();
         self.poll_library();
         self.poll_archive_check();
+        self.poll_folder_pick();
         self.restore_dialog(context, &palette);
         self.poll_qr_login();
         self.poll_update(context);
@@ -3429,6 +3642,7 @@ impl SteamPressApp {
             || self.platform_lookup.is_some()
             || self.library_check.is_some()
             || self.archive_check.is_some()
+            || self.folder_pick.is_some()
             || self
                 .restore
                 .as_ref()
@@ -4088,6 +4302,42 @@ mod tests {
     }
 
     #[test]
+    fn unsaved_settings_are_noticed_until_saved_or_discarded() {
+        let mut app = test_app("settings-unsaved");
+        assert!(!app.has_unsaved_settings());
+        let default_work = app.paths.work_dir.clone();
+        let chosen = app.paths.config_dir.join("chosen");
+        app.work_dir_text = chosen.display().to_string();
+        app.downloader_kind = DownloaderKind::DepotDownloader;
+        assert!(app.has_unsaved_settings());
+        app.discard_settings();
+        assert!(!app.has_unsaved_settings());
+        assert_eq!(app.downloader_kind, DownloaderKind::SteamCmd);
+
+        app.work_dir_text = "relative".to_string();
+        app.save_settings();
+        assert!(app.error.take().is_some() && app.has_unsaved_settings());
+
+        app.work_dir_text = chosen.display().to_string();
+        app.downloader_kind = DownloaderKind::DepotDownloader;
+        app.save_settings();
+        assert!(!app.has_unsaved_settings());
+        assert_eq!(app.paths.work_dir, chosen);
+        let loaded = Settings::load(&app.paths);
+        assert_eq!(loaded.downloader, Some(DownloaderKind::DepotDownloader));
+        // Other choices do not save what is being edited.
+        app.settings.uploader = "someone".to_string();
+        app.settings.dark_mode = false;
+        app.store_choice(|settings| settings.dark_mode = false);
+        assert!(app.has_unsaved_settings());
+        let loaded = Settings::load(&app.paths);
+        assert!(!loaded.dark_mode && loaded.uploader.is_empty());
+        app.work_dir_text.clear();
+        app.save_settings();
+        assert_eq!(app.paths.work_dir, default_work);
+    }
+
+    #[test]
     fn updates_found_by_a_check_can_be_queued() {
         let mut app = test_app("library-updates");
         let release = steam_press_core::template::Release {
@@ -4096,7 +4346,7 @@ mod tests {
             stem: "Game.Build.1.public",
             archive: "Game.Build.1.Win64.public",
             known_depots: &[],
-            dlc_depots: &[],
+            dlc_apps: &std::collections::BTreeMap::new(),
         };
         std::fs::create_dir_all(release.output_dir.join(release.archive)).unwrap();
         let data = steam_press_core::template::TemplateData {

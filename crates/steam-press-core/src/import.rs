@@ -14,6 +14,7 @@ use crate::template::{self, TemplateData, TemplateDepot};
 use crate::vdf;
 use crate::verify::{self, Inventory, VerifyError};
 use chrono::Utc;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -151,10 +152,12 @@ impl Installation {
 fn verification_error(error: VerifyError) -> PipelineError {
     match error {
         VerifyError::Cancelled => PipelineError::Invalid("import cancelled".to_string()),
-        VerifyError::Failed(message) => PipelineError::Invalid(format!(
+        VerifyError::Failed(message) | VerifyError::Unavailable(message) => {
+            PipelineError::Invalid(format!(
             "verification: {message}\nNothing was archived. If files are missing or modified, use \
              \"Verify integrity of game files\" in Steam, then try again."
-        )),
+        ))
+        }
     }
 }
 
@@ -436,13 +439,11 @@ pub fn import_local_with_info(
         .flat_map(|info| &info.depots)
         .map(|depot| depot.depot_id.clone())
         .collect();
-    let dlc_depots: Vec<String> = installation
+    let dlc_apps: BTreeMap<String, String> = installation
         .depots
         .iter()
-        .filter(|(depot_id, _, dlc)| {
-            dlc.is_some() && !known_depots.is_empty() && !known_depots.contains(depot_id)
-        })
-        .map(|(depot_id, _, _)| depot_id.clone())
+        .filter(|(depot_id, ..)| !known_depots.is_empty() && !known_depots.contains(depot_id))
+        .filter_map(|(depot_id, _, dlc)| Some((depot_id.clone(), dlc.clone()?)))
         .collect();
     let release = template::Release {
         output_dir: &output_dir,
@@ -450,7 +451,7 @@ pub fn import_local_with_info(
         stem: &naming::release_stem(&name, &build_id, &options.branch),
         archive: &stem,
         known_depots: &known_depots,
-        dlc_depots: &dlc_depots,
+        dlc_apps: &dlc_apps,
     };
     template::write_info_files(
         &release,

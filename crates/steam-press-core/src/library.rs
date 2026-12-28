@@ -1,5 +1,6 @@
 //! Games already archived, and whether Steam has newer files for them.
 
+use crate::check::Verification;
 use crate::config::{Paths, Settings};
 use crate::downloader::steamcmd::Lookup;
 use crate::events::CancellationToken;
@@ -10,13 +11,15 @@ use crate::template::TemplateData;
 use crate::{archive, check as script};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const DAY: i64 = 24 * 60 * 60;
+/// Age after which an archive is worth verifying again.
+const VERIFY_AFTER: i64 = 90 * DAY;
 /// Delay before an automatic check tries again after a failure.
 const RETRY: i64 = 60 * 60;
 
@@ -33,9 +36,9 @@ pub struct Record {
     /// Every depot the app had, to recognize the ones added later.
     #[serde(default)]
     pub known_depots: Vec<String>,
-    /// Depots of separate DLC apps. The game's metadata does not describe them.
+    /// Depots of separate DLC apps, with the app that describes them.
     #[serde(default)]
-    pub dlc_depots: Vec<String>,
+    pub dlc_apps: BTreeMap<String, String>,
     /// Made by `steam-clean-backup.sh`.
     #[serde(skip)]
     pub from_script: bool,
@@ -75,6 +78,8 @@ pub enum ArchiveStatus {
     Outdated,
     /// Outdated, but the user does not want this build.
     Ignored,
+    /// Only DLC published as separate apps changed.
+    DlcOutdated,
     /// The archive does not tell what it contains.
     Unknown,
 }
@@ -87,6 +92,7 @@ impl ArchiveStatus {
             Self::SameFiles => "Up to date (same files)",
             Self::Outdated => "Update available",
             Self::Ignored => "Update ignored",
+            Self::DlcOutdated => "DLC update available",
             Self::Unknown => "Unknown build",
         }
     }
@@ -98,6 +104,7 @@ impl ArchiveStatus {
             Self::SameFiles => "sameFiles",
             Self::Outdated => "outdated",
             Self::Ignored => "ignored",
+            Self::DlcOutdated => "dlcOutdated",
             Self::Unknown => "unknown",
         }
     }
@@ -114,6 +121,10 @@ pub struct ArchivedSystem {
     pub status: ArchiveStatus,
     /// Made by `steam-clean-backup.sh`.
     pub from_script: bool,
+    /// Last verification of the archive as it is now.
+    pub verification: Option<Verification>,
+    /// Neither packed nor verified for a long time.
+    pub verification_due: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -185,6 +196,8 @@ struct Check {
     state: Option<BranchState>,
     /// Build the user does not want. A later one is announced again.
     ignored_build: Option<String>,
+    /// Manifests of the archived depots that belong to separate DLC apps.
+    dlc: BTreeMap<String, String>,
 }
 
 impl Check {
@@ -225,6 +238,27 @@ pub fn ignore_build(paths: &Paths, game: &GameKey, build_id: Option<&str>) -> io
 }
 
 fn status(record: &Record, platform: Platform, check: Option<&Check>) -> ArchiveStatus {
+    let status = game_status(record, platform, check);
+    let dlc_changed = |check: &Check| {
+        check.checked_at >= record.packed_at
+            && record.data.depots.iter().any(|depot| {
+                record.dlc_apps.contains_key(&depot.depot_id)
+                    && check
+                        .dlc
+                        .get(&depot.depot_id)
+                        .is_some_and(|manifest| *manifest != depot.manifest_id)
+            })
+    };
+    match status {
+        ArchiveStatus::Current | ArchiveStatus::SameFiles if check.is_some_and(dlc_changed) => {
+            ArchiveStatus::DlcOutdated
+        }
+        status => status,
+    }
+}
+
+/// Compares the game's own depots.
+fn game_status(record: &Record, platform: Platform, check: Option<&Check>) -> ArchiveStatus {
     let Some((check, state)) = check.and_then(|check| Some((check, check.state.as_ref()?))) else {
         return ArchiveStatus::NotChecked;
     };
@@ -238,7 +272,7 @@ fn status(record: &Record, platform: Platform, check: Option<&Check>) -> Archive
     // An encrypted archive of the script only tells its build.
     let unlisted = record.data.depots.is_empty();
     let own =
-        |depot: &&crate::template::TemplateDepot| !record.dlc_depots.contains(&depot.depot_id);
+        |depot: &&crate::template::TemplateDepot| !record.dlc_apps.contains_key(&depot.depot_id);
     let changed = unlisted
         || record.data.depots.iter().filter(own).any(|depot| {
             match state.depots.get(&depot.depot_id) {
@@ -264,9 +298,8 @@ fn status(record: &Record, platform: Platform, check: Option<&Check>) -> Archive
     }
 }
 
-/// Lists the archived games, those to update first.
-pub fn load(paths: &Paths, settings: &Settings) -> Vec<LibraryGame> {
-    let output_dir = settings.output_dir(paths);
+/// Every archive still on disk.
+fn archives(paths: &Paths, output_dir: &Path) -> BTreeMap<GameKey, Vec<Record>> {
     let mut groups: BTreeMap<GameKey, Vec<Record>> = BTreeMap::new();
     for entry in fs::read_dir(paths.releases_dir())
         .into_iter()
@@ -274,18 +307,35 @@ pub fn load(paths: &Paths, settings: &Settings) -> Vec<LibraryGame> {
         .flatten()
     {
         for record in read_records(&entry.path()) {
-            if record.exists(&output_dir) {
+            if record.exists(output_dir) {
                 let key = (record.data.app_id.clone(), record.data.branch.clone());
                 groups.entry(key).or_default().push(record);
             }
         }
     }
 
-    for record in script::script_archives(&output_dir) {
+    for record in script::script_archives(output_dir) {
         let key = (record.data.app_id.clone(), record.data.branch.clone());
         groups.entry(key).or_default().push(record);
     }
+    groups
+}
 
+/// DLC apps whose files are in the archives of a game.
+fn dlc_apps(paths: &Paths, settings: &Settings, game: &GameKey) -> BTreeSet<String> {
+    archives(paths, &settings.output_dir(paths))
+        .remove(game)
+        .into_iter()
+        .flatten()
+        .flat_map(|record| record.dlc_apps.into_values())
+        .collect()
+}
+
+/// Lists the archived games, those to update first.
+pub fn load(paths: &Paths, settings: &Settings) -> Vec<LibraryGame> {
+    let output_dir = settings.output_dir(paths);
+    let groups = archives(paths, &output_dir);
+    let verifications = script::verifications(paths);
     let checks = load_checks(paths);
     let now = Utc::now().timestamp();
     let mut games: Vec<LibraryGame> = groups
@@ -303,7 +353,14 @@ pub fn load(paths: &Paths, settings: &Settings) -> Vec<LibraryGame> {
                         .iter()
                         .find(|record| record.data.os == platform.os_tag())?;
                     let directory = record.directory(&output_dir).to_path_buf();
+                    let verification = verifications
+                        .get(&(directory.clone(), record.archive.clone()))
+                        .filter(|known| known.is_about(&directory, &record.archive))
+                        .cloned();
+                    let checked_at = verification.as_ref().map_or(0, |known| known.verified_at);
                     Some(ArchivedSystem {
+                        verification_due: now - checked_at.max(record.packed_at) >= VERIFY_AFTER,
+                        verification,
                         platform: *platform,
                         size: archive::output_size(&directory, &record.archive),
                         archive: record.archive.clone(),
@@ -345,10 +402,17 @@ pub fn check(
     progress: impl Fn(usize, usize),
 ) -> Result<(), String> {
     let lookup = Lookup::load(paths, settings);
-    check_with(paths, games, cancel, progress, |appid, branch| {
+    let fetch = |appid: &str, branch: &str| {
         // Requests are spread to stay clear of the service's limit.
         std::thread::sleep(Duration::from_millis(500));
         steam::fetch_branch_state(appid, branch, &lookup)
+    };
+    check_with(paths, games, cancel, progress, fetch, |game| {
+        dlc_apps(paths, settings, game)
+            .iter()
+            .filter_map(|appid| steam::fetch_dlc(appid).ok())
+            .flat_map(|app| steam::depot_manifests(&app, &game.1))
+            .collect()
     })
 }
 
@@ -358,9 +422,11 @@ fn check_with(
     cancel: &CancellationToken,
     progress: impl Fn(usize, usize),
     fetch: impl Fn(&str, &str) -> Result<BranchState, steam::StateError>,
+    fetch_dlc: impl Fn(&GameKey) -> BTreeMap<String, String>,
 ) -> Result<(), String> {
     let mut unreachable = None;
-    for (index, (appid, branch)) in games.iter().enumerate() {
+    for (index, game) in games.iter().enumerate() {
+        let (appid, branch) = game;
         if cancel.is_cancelled() {
             break;
         }
@@ -369,6 +435,12 @@ fn check_with(
             // Without the service, the other games would only wait in vain.
             Some(message) => Err(steam::StateError::Unreachable(String::clone(message))),
             None => fetch(appid, branch),
+        };
+
+        let dlc = if result.is_ok() {
+            fetch_dlc(game)
+        } else {
+            BTreeMap::new()
         };
 
         let now = Utc::now().timestamp();
@@ -382,6 +454,8 @@ fn check_with(
                 check.checked_at = now;
                 check.error = None;
                 check.state = Some(state);
+                // One that did not answer keeps its last known version.
+                check.dlc.extend(dlc);
             }
             Err(error) => {
                 check.error = Some(error.to_string());
@@ -410,7 +484,7 @@ mod tests {
             directory: None,
             packed_at,
             known_depots: vec!["11".into(), "12".into()],
-            dlc_depots: Vec::new(),
+            dlc_apps: BTreeMap::new(),
             from_script: false,
             data: TemplateData {
                 game_name: "Game".into(),
@@ -464,6 +538,7 @@ mod tests {
             &CancellationToken::new(),
             |_, _| {},
             |_, _| Ok(state.clone()),
+            |_| BTreeMap::new(),
         )
         .unwrap();
     }
@@ -547,11 +622,36 @@ mod tests {
             manifest_id: "x".into(),
             ..Default::default()
         });
-        packed.dlc_depots = vec!["30".into()];
+        packed.dlc_apps = BTreeMap::from([("30".into(), "300".into())]);
         store(&paths, &[packed]);
         check_once(&paths, state("2", &[("11", "a", &["windows"])]));
-        let games = load(&paths, &Settings::default());
-        assert_eq!(games[0].systems[0].status, ArchiveStatus::SameFiles);
+        let status = || load(&paths, &Settings::default())[0].systems[0].status;
+        assert_eq!(status(), ArchiveStatus::SameFiles);
+
+        // Its own app tells when it changes, even if the game does not.
+        assert_eq!(
+            dlc_apps(
+                &paths,
+                &Settings::default(),
+                &("10".into(), "public".into())
+            ),
+            BTreeSet::from(["300".to_string()])
+        );
+        let check = |build: &str, manifest: &str| {
+            let games = [("10".to_string(), "public".to_string())];
+            let state = state(build, &[("11", "a", &["windows"])]);
+            let dlc = BTreeMap::from([("30".to_string(), manifest.to_string())]);
+            let cancel = CancellationToken::new();
+            let fetch = |_: &str, _: &str| Ok(state.clone());
+            check_with(&paths, &games, &cancel, |_, _| {}, fetch, |_| dlc.clone()).unwrap();
+        };
+        check("1", "x");
+        assert_eq!(status(), ArchiveStatus::Current);
+        check("1", "y");
+        assert_eq!(status(), ArchiveStatus::DlcOutdated);
+        assert!(load(&paths, &Settings::default())[0]
+            .update_jobs()
+            .is_empty());
     }
 
     #[test]
@@ -632,6 +732,7 @@ mod tests {
                 calls.set(calls.get() + 1);
                 Err(steam::StateError::Unreachable("offline".into()))
             },
+            |_| BTreeMap::new(),
         );
         assert_eq!(result, Err("offline".to_string()));
         assert_eq!(calls.get(), 1);

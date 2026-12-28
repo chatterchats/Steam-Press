@@ -22,6 +22,12 @@ All notable changes are documented here. The format follows
 - DLC published as separate apps are downloaded with DepotDownloader and added to
   the game, once verified and free of conflicts. `pack` tells what became of each
   DLC. Turn it off with `--no-dlc` or in Settings.
+- Verification results are remembered until the archive changes. The library shows
+  when each archive was verified, and offers to verify those that were neither
+  packed nor verified for 90 days.
+- The library tells when only a DLC published as a separate app was updated.
+- Work directory in Settings (`workdir`), and Browse buttons for folders.
+- Settings tell when changes are not saved, and can discard them.
 - `steam-press library verify`, and "Verify" in the GUI, unpack an archive aside
   and compare every file with the Steam manifests stored inside.
 - `steam-press restore`, and "Restore" in the GUI, put an archived game back into
@@ -51,9 +57,11 @@ All notable changes are documented here. The format follows
 
 ### Fixed
 
+- The download engine chosen in Settings is saved.
+- Keeping the prepared folder works when the output is on another drive.
 - Games whose builds are missing from the public metadata service are looked up
-  with SteamCMD, which must remember the sign-in of the saved account
-  (`steamcmd +login <name> +quit`, once). When that fails too, or the branch does not
+  with SteamCMD, after signing it in once with `steam-press login --steamcmd`. It
+  has its own data directory: the Steam client erases that sign-in otherwise. When that fails too, or the branch does not
   exist, `pack` stops (unless the branch has a password) instead of naming the archive `Build.Unknown`.
 - SteamCMD writes the game at the root of its install directory, so archives
   made with it contained no game files. They are now moved to

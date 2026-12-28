@@ -3,7 +3,7 @@
 use crate::acf;
 use crate::archive;
 use crate::compressor::Compressor;
-use crate::config::Settings;
+use crate::config::{Paths, Settings};
 use crate::downloader::process::run_streaming;
 use crate::downloader::DownloadError;
 use crate::events::{CancellationToken, EventSink};
@@ -11,8 +11,10 @@ use crate::library::Record;
 use crate::platform::Platform;
 use crate::template::{TemplateData, TemplateDepot};
 use crate::verify::{self, Inventory, VerifyError};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -126,7 +128,7 @@ fn script_record(path: &Path) -> Option<Record> {
             .try_into()
             .ok()?,
         known_depots: Vec::new(),
-        dlc_depots: Vec::new(),
+        dlc_apps: BTreeMap::new(),
         from_script: true,
         data: TemplateData {
             game_name: field("name").unwrap_or(name.game),
@@ -141,6 +143,112 @@ fn script_record(path: &Path) -> Option<Record> {
 }
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Directory of an archive, and its name without extension.
+pub type ArchiveKey = (PathBuf, String);
+
+/// Result of verifying one archive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Verification {
+    pub directory: PathBuf,
+    pub archive: String,
+    pub verified_at: i64,
+    /// Files that matched, or what is wrong.
+    pub result: Result<usize, String>,
+    /// Size and date of the archive, to notice a replaced one.
+    size: u64,
+    modified: i64,
+}
+
+impl Verification {
+    /// Whether the archive is still the one that was verified.
+    pub(crate) fn is_about(&self, directory: &Path, stem: &str) -> bool {
+        (self.size, self.modified) == fingerprint(directory, stem)
+    }
+}
+
+fn fingerprint(directory: &Path, stem: &str) -> (u64, i64) {
+    let parts = [Compressor::SevenZip, Compressor::Rar]
+        .into_iter()
+        .filter_map(|compressor| archive::archive_parts(directory, stem, compressor).ok())
+        .flatten()
+        .chain(
+            [directory.join(stem)]
+                .into_iter()
+                .filter(|path| path.is_dir()),
+        );
+    let mut found = (0, 0);
+    for metadata in parts.filter_map(|part| fs::metadata(part).ok()) {
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |time| time.as_secs() as i64);
+        if metadata.is_file() {
+            found.0 += metadata.len();
+        }
+        found.1 = found.1.max(modified);
+    }
+    found
+}
+
+/// Results of the last verifications.
+pub fn verifications(paths: &Paths) -> HashMap<ArchiveKey, Verification> {
+    let known: Vec<Verification> = fs::read_to_string(paths.verifications_file())
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    known
+        .into_iter()
+        .map(|known| ((known.directory.clone(), known.archive.clone()), known))
+        .collect()
+}
+
+/// Verifies an archive and remembers the result, unless the check itself was
+/// not possible.
+pub fn verify_and_remember(
+    settings: &Settings,
+    paths: &Paths,
+    key: &ArchiveKey,
+    password: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<usize, VerifyError> {
+    let (directory, stem) = key;
+    let (size, modified) = fingerprint(directory, stem);
+    let result = verify_archive(settings, &paths.work_dir, directory, stem, password, cancel);
+    let outcome = match &result {
+        Ok(files) => Ok(*files),
+        Err(VerifyError::Failed(error)) => Err(error.clone()),
+        Err(VerifyError::Cancelled | VerifyError::Unavailable(_)) => return result,
+    };
+    let mut known = verifications(paths);
+    // Forget deleted archives, but not those of a drive that is not connected.
+    known.retain(|(directory, stem), _| {
+        !directory.is_dir() || archive::output_exists(directory, stem)
+    });
+    known.insert(
+        key.clone(),
+        Verification {
+            directory: directory.clone(),
+            archive: stem.clone(),
+            verified_at: Utc::now().timestamp(),
+            result: outcome,
+            size,
+            modified,
+        },
+    );
+    let mut known: Vec<_> = known.into_values().collect();
+    known.sort_by(|a, b| (&a.directory, &a.archive).cmp(&(&b.directory, &b.archive)));
+    let save = || -> io::Result<()> {
+        fs::create_dir_all(&paths.data_dir)?;
+        let path = paths.verifications_file();
+        let temporary = path.with_extension("tmp");
+        fs::write(&temporary, serde_json::to_string_pretty(&known)?)?;
+        fs::rename(temporary, path)
+    };
+    save().map_err(|error| VerifyError::Unavailable(format!("saving the result: {error}")))?;
+    result
+}
 
 /// Proves that an archive still holds exactly the files Steam published, from
 /// the depot manifests stored inside. Returns how many files were checked.
@@ -218,12 +326,14 @@ pub(crate) fn unpack(
             Some((compressor, parts.into_iter().next()?))
         });
     let Some((compressor, first)) = found else {
-        return Err(VerifyError::Failed("the archive is missing".to_string()));
+        return Err(VerifyError::Unavailable(
+            "the archive is missing".to_string(),
+        ));
     };
     check_sums(directory, stem, cancel)?;
 
     let staging = Staging::new(parent)
-        .map_err(|error| VerifyError::Failed(format!("{}: {error}", parent.display())))?;
+        .map_err(|error| VerifyError::Unavailable(format!("{}: {error}", parent.display())))?;
     let password = password
         .filter(|password| !password.is_empty())
         .unwrap_or_else(|| settings.archive_password());
@@ -272,7 +382,8 @@ fn extract(
     password: &str,
     cancel: &CancellationToken,
 ) -> Result<(), VerifyError> {
-    let binary = archive::compressor_binary(compressor, settings)?;
+    let binary =
+        archive::compressor_binary(compressor, settings).map_err(VerifyError::Unavailable)?;
     let run = |arguments: &[&str]| -> Result<String, VerifyError> {
         let mut command = Command::new(&binary);
         command
@@ -289,20 +400,24 @@ fn extract(
             if error == DownloadError::Cancelled {
                 VerifyError::Cancelled
             } else {
-                VerifyError::Failed(error.to_string())
+                VerifyError::Unavailable(error.to_string())
             }
         })?;
         if output.code == 0 {
             return Ok(output.output);
         }
         let text = output.output.to_ascii_lowercase();
-        Err(VerifyError::Failed(
-            if text.contains("wrong password") || text.contains("incorrect password") {
-                WRONG_PASSWORD.to_string()
-            } else {
-                format!("the archive cannot be unpacked (exit code {})", output.code)
-            },
-        ))
+        let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
+        Err(if has(&["wrong password", "incorrect password"]) {
+            VerifyError::Unavailable(WRONG_PASSWORD.to_string())
+        } else if has(&["no space left", "not enough space", "permission denied"]) {
+            VerifyError::Unavailable("the archive could not be written to disk".to_string())
+        } else {
+            VerifyError::Failed(format!(
+                "the archive cannot be unpacked (exit code {})",
+                output.code
+            ))
+        })
     };
     let mut links = false;
     if compressor == Compressor::SevenZip {
@@ -314,7 +429,7 @@ fn extract(
             .sum();
         let needed = size.saturating_add(settings.disk_margin_mb.saturating_mul(1024 * 1024));
         if fs2::available_space(target).is_ok_and(|free| free < needed) {
-            return Err(VerifyError::Failed(format!(
+            return Err(VerifyError::Unavailable(format!(
                 "unpacking this archive needs {:.1} GiB free in {}",
                 needed as f64 / f64::from(1u32 << 30),
                 target.parent().unwrap_or(target).display()
@@ -535,6 +650,30 @@ mod tests {
         let path = first.0.clone();
         drop(first);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn remembers_results_until_the_archive_changes() {
+        let paths = Paths::under(temp_dir("verifications"));
+        let directory = paths.output_dir.clone();
+        let packed = directory.join("Packed");
+        fs::create_dir_all(&packed).unwrap();
+        let key = (directory.clone(), "Packed".to_string());
+        let run = |key: &ArchiveKey| {
+            let cancel = CancellationToken::new();
+            verify_and_remember(&Settings::default(), &paths, key, None, &cancel)
+        };
+        // It has no manifests, which is a result.
+        assert!(run(&key).is_err());
+        let known = verifications(&paths);
+        assert!(known[&key].result.is_err() && known[&key].is_about(&directory, "Packed"));
+        // A missing archive is not.
+        assert!(run(&(directory.clone(), "Other".to_string())).is_err());
+        assert_eq!(verifications(&paths).len(), 1);
+
+        fs::remove_dir(&packed).unwrap();
+        fs::write(directory.join("Packed.7z"), b"replaced").unwrap();
+        assert!(!known[&key].is_about(&directory, "Packed"));
     }
 
     #[test]

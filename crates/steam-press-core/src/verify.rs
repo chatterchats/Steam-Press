@@ -17,13 +17,15 @@ const LISTED: usize = 20;
 pub enum VerifyError {
     Cancelled,
     Failed(String),
+    /// The check could not be made, which says nothing about the files.
+    Unavailable(String),
 }
 
 impl fmt::Display for VerifyError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Cancelled => formatter.write_str("cancelled"),
-            Self::Failed(message) => formatter.write_str(message),
+            Self::Failed(message) | Self::Unavailable(message) => formatter.write_str(message),
         }
     }
 }
@@ -448,12 +450,12 @@ fn check_link(
 }
 
 #[cfg(unix)]
-fn make_link(target: &str, link: &Path) -> io::Result<()> {
+pub(crate) fn make_link(target: &str, link: &Path) -> io::Result<()> {
     std::os::unix::fs::symlink(target, link)
 }
 
 #[cfg(not(unix))]
-fn make_link(_target: &str, link: &Path) -> io::Result<()> {
+pub(crate) fn make_link(_target: &str, link: &Path) -> io::Result<()> {
     Err(io::Error::other(format!(
         "{}: this build contains symbolic links, which need Linux or macOS",
         link.display()

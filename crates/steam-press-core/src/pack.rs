@@ -14,11 +14,12 @@ use crate::naming;
 use crate::queue::GameJob;
 use crate::steam::{self, DepotEntry, StoreInfo};
 use crate::template::{self, TemplateData, TemplateDepot};
+use crate::tooling;
 use crate::verify::{self, Inventory, VerifyError};
 use chrono::{DateTime, Utc};
 use fs2::available_space;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -234,7 +235,7 @@ pub struct Packer {
 
 impl Packer {
     pub fn new(options: PackOptions) -> Self {
-        let lookup = Lookup::new(&options.settings, &options.credentials);
+        let lookup = Lookup::new(&options.paths, &options.settings, &options.credentials);
         Self::with_preflight(options, Arc::new(move |job| fetch_preflight(job, &lookup)))
     }
 
@@ -353,7 +354,7 @@ impl Packer {
                 stem: &naming::release_stem(&preflight.name, &preflight.build_id, &job.branch),
                 archive: &stem,
                 known_depots: &[],
-                dlc_depots: &[],
+                dlc_apps: &BTreeMap::new(),
             };
             let notes = if self.options.dry_run {
                 Ok(Vec::new())
@@ -596,7 +597,7 @@ impl Packer {
             Err(VerifyError::Cancelled) => {
                 return self.cancelled(job, stem, started, preflight, &sink);
             }
-            Err(VerifyError::Failed(message)) => {
+            Err(VerifyError::Failed(message) | VerifyError::Unavailable(message)) => {
                 if let Err(error) =
                     write_checkpoint(&work_dir, CheckpointStage::Rejected, &temp, None)
                 {
@@ -806,11 +807,13 @@ impl Packer {
                 .iter()
                 .map(|depot| depot.depot_id.clone())
                 .collect::<Vec<_>>(),
-            dlc_depots: &dlc
+            dlc_apps: &dlc
                 .iter()
-                .flat_map(|dlc| &dlc.depots)
-                .map(|depot| depot.depot_id.clone())
-                .collect::<Vec<_>>(),
+                .flat_map(|dlc| {
+                    let owned = |depot: &DepotEntry| (depot.depot_id.clone(), dlc.appid.clone());
+                    dlc.depots.iter().map(owned).collect::<Vec<_>>()
+                })
+                .collect(),
         };
         let info_files = match template::write_info_files(
             &release,
@@ -1034,7 +1037,12 @@ pub(crate) fn compress_directory(
         if target.exists() {
             fs::remove_dir_all(&target).map_err(|error| PipelineError::Io(error.to_string()))?;
         }
-        fs::rename(source_dir, &target).map_err(|error| PipelineError::Io(error.to_string()))?;
+        if let Err(error) = tooling::move_directory(source_dir, &target, cancel) {
+            if cancel.is_cancelled() {
+                return Ok(CompressOutcome::Cancelled);
+            }
+            return Err(PipelineError::Io(error.to_string()));
+        }
         return Ok(CompressOutcome::Done(target));
     }
 
