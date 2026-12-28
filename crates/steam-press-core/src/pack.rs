@@ -707,9 +707,14 @@ impl Packer {
             depots: template_depots.clone(),
         };
 
+        let release = template::Release {
+            output_dir: &output_dir,
+            records_dir: &self.options.paths.releases_dir(),
+            stem: &naming::release_stem(&preflight.name, &preflight.build_id, &job.branch),
+            archive: &stem,
+        };
         let info_files = match template::write_info_files(
-            &output_dir,
-            &stem,
+            &release,
             &data,
             self.options.settings.upload_crew_mode,
             custom_template.as_deref(),

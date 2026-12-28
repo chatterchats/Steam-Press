@@ -53,6 +53,7 @@ produit une sortie exploitable par un script ; l'option est globale et fonctionn
 
 ```bash
 steam-press queue add 2379780 --os lin64 --branch public
+steam-press queue add 2379780 --os all        # un job par système pris en charge
 steam-press queue add 123456 --os win64 --branch beta --branch-password secret
 steam-press queue list
 steam-press queue move 2 1

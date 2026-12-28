@@ -119,6 +119,9 @@ steam-press pack --appid 2379780 --os lin64 --dry-run
 steam-press pack --appid 2379780 --os lin64 --downloader steamcmd
 steam-press pack --appid 2379780 --os lin64 --fresh
 
+# One archive per system the game supports (Windows, Linux, macOS).
+steam-press pack --appid 2379780 --os all
+
 # Import an existing installation and produce the usual archive.
 steam-press import ~/.local/share/Steam/steamapps/common/MyGame --appid 2379780 --compressor 7z
 

@@ -92,6 +92,8 @@ impl Downloader for DepotDownloader {
             return Err(classify_failure(output));
         }
 
+        check_availability(request, &output)?;
+
         let content_dir = stage_download(request)?;
         let manifest = content_dir.join(format!("appmanifest_{}.acf", request.appid));
         Ok(DownloadReport {
@@ -250,6 +252,33 @@ fn login_args(credentials: &super::Credentials, steam_guard_code: Option<&str>) 
         args.push("-no-mobile".to_string());
     }
     args
+}
+
+/// DepotDownloader succeeds without downloading anything when Steam offers no
+/// depot of the build to the account.
+fn check_availability(
+    request: &DownloadRequest,
+    output: &CommandOutput,
+) -> Result<(), DownloadError> {
+    let refused: Vec<&str> = output
+        .output
+        .lines()
+        .filter_map(|line| {
+            line.trim()
+                .strip_prefix("Depot ")?
+                .strip_suffix(" is not available from this account.")
+        })
+        .collect();
+    let received = verify::manifests_in(&request.work_dir.join(".DepotDownloader"))
+        .is_ok_and(|manifests| !manifests.is_empty());
+    if refused.is_empty() || received {
+        return Ok(());
+    }
+    Err(DownloadError::Failed(format!(
+        "Steam does not offer the {} build to this account (depots {})",
+        request.platform.label(),
+        refused.join(", ")
+    )))
 }
 
 /// Without a valid token DepotDownloader falls back to asking for a password,
@@ -447,6 +476,26 @@ mod tests {
             stdin_input(&Credentials::anonymous(), Some("ABCDE")).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn explains_a_build_the_account_cannot_download() {
+        let dir = crate::test_support::temp_dir("depotdownloader-refused");
+        let request = DownloadRequest::for_job(
+            GameJob::new(Platform::Mac, "1007"),
+            Credentials::anonymous(),
+            &dir,
+        );
+        let output = CommandOutput {
+            code: 0,
+            output: "Depot 1005 is not available from this account.\n".to_string(),
+        };
+        let error = check_availability(&request, &output).unwrap_err();
+        assert!(error.to_string().contains("1005"), "{error}");
+
+        // Refused depots are normal when others were downloaded: DLC not owned.
+        crate::test_support::write_manifest(&dir.join(".DepotDownloader"), 10, 20, &[]);
+        assert!(check_availability(&request, &output).is_ok());
     }
 
     #[test]

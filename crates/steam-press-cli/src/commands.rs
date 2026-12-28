@@ -556,20 +556,26 @@ fn queue(cli: &Cli, action: &QueueAction) -> Result<ExitCode, String> {
         } => {
             let path = game_queue_file(cli, file);
             let mut load = load_game_queue(&path)?;
-            let job = GameJob::new(Platform::from(*os), appid.clone())
-                .with_branch(branch.clone(), branch_password.clone().unwrap_or_default());
-            job.validate()?;
-            if load.jobs.contains(&job) {
+            let count = load.jobs.len();
+            for platform in os.platforms(appid)? {
+                let job = GameJob::new(platform, appid.clone())
+                    .with_branch(branch.clone(), branch_password.clone().unwrap_or_default());
+                job.validate()?;
+                if !load.jobs.contains(&job) {
+                    load.jobs.push(job);
+                }
+            }
+            let added = load.jobs.len() - count;
+            if added == 0 {
                 return Err("this job is already queued".to_string());
             }
-            load.jobs.push(job);
             save_game_queue(&path, &load.jobs)?;
             if cli.json {
                 print_json(
                     serde_json::json!({"ok": true, "file": path.display().to_string(), "count": load.jobs.len()}),
                 )?;
             } else {
-                println!("Job added ({}).", path.display());
+                println!("{added} job(s) added ({}).", path.display());
             }
         }
         QueueAction::Remove { index, file } => {
@@ -687,12 +693,12 @@ fn pack(cli: &Cli, args: &PackArgs) -> Result<ExitCode, String> {
         jobs.extend(load_game_queue(file)?.jobs);
     }
     if let Some(appid) = &args.appid {
-        jobs.push(
-            GameJob::new(Platform::from(args.os), appid.clone()).with_branch(
+        for platform in args.os.platforms(appid)? {
+            jobs.push(GameJob::new(platform, appid.clone()).with_branch(
                 args.branch.clone(),
                 args.branch_password.clone().unwrap_or_default(),
-            ),
-        );
+            ));
+        }
     }
     if jobs.is_empty() {
         return Err("no jobs: provide --appid or --queue".to_string());
@@ -761,6 +767,22 @@ fn pack(cli: &Cli, args: &PackArgs) -> Result<ExitCode, String> {
 
     if cli.json {
         print_json(pack_json(&outcomes))?;
+    } else if jobs.len() > 1 {
+        println!(
+            "\n{} of {} jobs succeeded:",
+            jobs.len() - failed,
+            jobs.len()
+        );
+        for (job, outcome) in jobs.iter().zip(&outcomes) {
+            let status = match outcome.status {
+                PackStatus::Completed if args.dry_run => "ready (dry run)",
+                PackStatus::Completed => "completed",
+                PackStatus::Skipped => "already packed",
+                PackStatus::Failed(_) => "FAILED",
+                PackStatus::Cancelled => "cancelled",
+            };
+            println!("  {} {}: {status}", job.appid, job.platform.label());
+        }
     }
 
     Ok(if failed > 0 {

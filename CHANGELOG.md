@@ -12,6 +12,8 @@ All notable changes are documented here. The format follows
   before it is archived. Missing, modified or unexpected files, depots of
   another build and executables of another platform stop the job. The manifests
   used are stored in the archive under `depotcache/`.
+- `--os all` for `pack` and `queue add`, and "All supported" in the GUI, make one
+  archive per system the game supports. 64-bit builds are preferred.
 - Sign-in with a QR code: `steam-press login --qr`, or Settings > Steam account.
   No password is stored; DepotDownloader keeps the token and is selected
   automatically.
@@ -20,6 +22,8 @@ All notable changes are documented here. The format follows
 
 ### Changed
 
+- One release notes file, `<Game>.Build.<build>.<branch>.txt`, describes every
+  system of a build instead of one file per system.
 - The GUI no longer checks for updates or replaces itself.
 - `import` needs a game folder inside a Steam library. It uses the installed
   build, branch and depots instead of the current ones, copies only official
@@ -31,6 +35,7 @@ All notable changes are documented here. The format follows
 - SteamCMD writes the game at the root of its install directory, so archives
   made with it contained no game files. They are now moved to
   `steamapps/common/<installdir>`.
+- Metadata requests are reused for a minute and retried when rate limited.
 - SteamCMD runs no longer fail because of errors that earlier runs left in
   Steam's logs.
 - DepotDownloader received one `-depot` option per depot but only reads the

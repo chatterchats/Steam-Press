@@ -53,6 +53,17 @@ pub fn install_dir(name: &str) -> String {
 
 /// `<Game>.Build.<build>.<OS>.<branch>`, exactly like SuperSteamPacker.
 pub fn output_stem(game_name: &str, build_id: &str, platform: Platform, branch: &str) -> String {
+    let (game, branch) = stem_parts(game_name, build_id, branch);
+    format!("{game}.{}.{branch}", platform.os_tag())
+}
+
+/// Name shared by the archives of one build for every system.
+pub fn release_stem(game_name: &str, build_id: &str, branch: &str) -> String {
+    let (game, branch) = stem_parts(game_name, build_id, branch);
+    format!("{game}.{branch}")
+}
+
+fn stem_parts(game_name: &str, build_id: &str, branch: &str) -> (String, String) {
     let build = if build_id.trim().is_empty() {
         "Unknown"
     } else {
@@ -63,12 +74,9 @@ pub fn output_stem(game_name: &str, build_id: &str, platform: Platform, branch: 
     } else {
         branch.trim()
     };
-    format!(
-        "{}.Build.{}.{}.{}",
-        sanitize_game_name(game_name),
-        build,
-        platform.os_tag(),
-        branch
+    (
+        format!("{}.Build.{build}", sanitize_game_name(game_name)),
+        branch.to_string(),
     )
 }
 

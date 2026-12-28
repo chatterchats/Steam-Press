@@ -79,6 +79,11 @@ impl Paths {
         self.config_dir.join("depots.ini")
     }
 
+    /// What is known about packed builds, to describe them together.
+    pub fn releases_dir(&self) -> PathBuf {
+        self.data_dir.join("releases")
+    }
+
     pub fn templates_dir(&self) -> PathBuf {
         self.config_dir.join("templates")
     }

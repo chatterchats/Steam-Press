@@ -121,6 +121,14 @@ pub fn verify_archive(
     })
 }
 
+/// Whether a build was already packed, by any compressor or as a plain folder.
+pub fn output_exists(directory: &Path, stem: &str) -> bool {
+    directory.join(stem).is_dir()
+        || [Compressor::SevenZip, Compressor::Rar]
+            .into_iter()
+            .any(|compressor| archive_exists(directory, stem, compressor))
+}
+
 /// Lists the archive files for a stem, including split volumes.
 pub fn archive_parts(
     directory: &Path,

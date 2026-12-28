@@ -109,6 +109,30 @@ impl From<OsArg> for Platform {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum OsSelection {
+    Win64,
+    Win32,
+    Lin64,
+    Lin32,
+    Macos,
+    /// One build for each system the game supports.
+    All,
+}
+
+impl OsSelection {
+    pub fn platforms(self, appid: &str) -> Result<Vec<Platform>, String> {
+        Ok(vec![match self {
+            Self::Win64 => Platform::Win64,
+            Self::Win32 => Platform::Win32,
+            Self::Lin64 => Platform::Linux64,
+            Self::Lin32 => Platform::Linux32,
+            Self::Macos => Platform::Mac,
+            Self::All => return steam_press_core::steam::fetch_platforms(appid),
+        }])
+    }
+}
+
 #[derive(Debug, clap::Args)]
 pub struct LoginArgs {
     #[arg(long)]
@@ -143,8 +167,9 @@ pub enum QueueAction {
     },
     Add {
         appid: String,
+        /// System to queue; `all` adds one job per supported system.
         #[arg(long, value_enum, default_value = "lin64")]
-        os: OsArg,
+        os: OsSelection,
         #[arg(long, default_value = "public")]
         branch: String,
         #[arg(long)]
@@ -185,8 +210,9 @@ pub struct PackArgs {
     pub queue_files: Vec<PathBuf>,
     #[arg(long)]
     pub appid: Option<String>,
+    /// System to pack; `all` makes one archive per supported system.
     #[arg(long, value_enum, default_value = "lin64")]
-    pub os: OsArg,
+    pub os: OsSelection,
     #[arg(long, default_value = "public")]
     pub branch: String,
     #[arg(long)]
@@ -370,9 +396,19 @@ mod tests {
         let matches = Cli::try_parse_from(["steam-press", "pack", "--appid", "10"]).unwrap();
         match matches.command {
             Command::Pack(args) => {
-                assert!(matches!(args.os, OsArg::Lin64));
+                assert_eq!(args.os, OsSelection::Lin64);
                 assert_eq!(args.branch, "public");
             }
+            _ => panic!("expected pack"),
+        }
+    }
+
+    #[test]
+    fn pack_accepts_every_system_at_once() {
+        let matches =
+            Cli::try_parse_from(["steam-press", "pack", "--appid", "10", "--os", "all"]).unwrap();
+        match matches.command {
+            Command::Pack(args) => assert_eq!(args.os, OsSelection::All),
             _ => panic!("expected pack"),
         }
     }

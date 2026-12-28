@@ -71,7 +71,8 @@ enum Tab {
 #[derive(Debug, Clone)]
 struct GameForm {
     appid: String,
-    platform: Platform,
+    /// `None` queues one job per system the game supports.
+    platform: Option<Platform>,
     branch: String,
     branch_password: String,
 }
@@ -80,7 +81,7 @@ impl Default for GameForm {
     fn default() -> Self {
         Self {
             appid: String::new(),
-            platform: Platform::Linux64,
+            platform: Some(Platform::Linux64),
             branch: "public".to_string(),
             branch_password: String::new(),
         }
@@ -110,6 +111,11 @@ impl LoginForm {
                 .as_ref()
                 .is_some_and(|account| account.eq_ignore_ascii_case(self.username.trim()))
     }
+}
+
+struct PlatformLookup {
+    form: GameForm,
+    receiver: Receiver<Result<Vec<Platform>, String>>,
 }
 
 enum QrMessage {
@@ -279,6 +285,8 @@ pub struct SteamPressApp {
     game_search_error: Option<String>,
     game_search_receiver: Option<Receiver<Result<Vec<StoreSearchItem>, String>>>,
     searching_games: bool,
+    /// Game whose supported systems are being looked up.
+    platform_lookup: Option<PlatformLookup>,
     update: UpdateState,
     update_receiver: Option<Receiver<UpdateMessage>>,
     update_started: bool,
@@ -400,6 +408,7 @@ impl SteamPressApp {
             game_search_error: None,
             game_search_receiver: None,
             searching_games: false,
+            platform_lookup: None,
             update: UpdateState::default(),
             update_receiver: None,
             update_started: false,
@@ -463,6 +472,73 @@ impl SteamPressApp {
         self.game_search_error = None;
         self.game_search_results.clear();
         context.request_repaint();
+    }
+
+    fn add_game(&mut self) {
+        self.game_form.appid = self.game_form.appid.trim().to_string();
+        if !self
+            .game_form
+            .appid
+            .parse::<u64>()
+            .is_ok_and(|value| value > 0)
+        {
+            self.error = Some("Enter a valid numeric App ID.".to_string());
+            return;
+        }
+        let form = self.game_form.clone();
+        if let Some(platform) = form.platform {
+            self.queue_game(&form, &[platform]);
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        let appid = form.appid.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(steam_press_core::steam::fetch_platforms(&appid));
+        });
+        self.error = None;
+        self.platform_lookup = Some(PlatformLookup { form, receiver });
+    }
+
+    fn poll_platform_lookup(&mut self) {
+        let received = self
+            .platform_lookup
+            .as_ref()
+            .and_then(|lookup| lookup.receiver.try_recv().ok());
+        let Some(result) = received else {
+            return;
+        };
+        let Some(lookup) = self.platform_lookup.take() else {
+            return;
+        };
+        match result {
+            Ok(platforms) => self.queue_game(&lookup.form, &platforms),
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    fn queue_game(&mut self, form: &GameForm, platforms: &[Platform]) {
+        let added: Vec<&str> = platforms
+            .iter()
+            .filter(|platform| {
+                self.game_queue.push(
+                    GameJob::new(**platform, form.appid.clone())
+                        .with_branch(form.branch.clone(), form.branch_password.clone()),
+                )
+            })
+            .map(|platform| platform.label())
+            .collect();
+        if added.is_empty() {
+            self.error = Some("That job is already queued.".to_string());
+            return;
+        }
+        self.game_form.appid.clear();
+        self.game_form.branch_password.clear();
+        self.game_search.clear();
+        self.game_search_results.clear();
+        self.game_search_error = None;
+        self.error = None;
+        self.status_message = Some(format!("Added to the queue: {}.", added.join(", ")));
+        self.persist_queues();
     }
 
     fn poll_game_search(&mut self) {
@@ -1683,13 +1759,22 @@ impl SteamPressApp {
                 });
                 field(ui, palette, "Platform", 126.0, |ui| {
                     egui::ComboBox::from_id_salt("game-platform")
-                        .selected_text(self.game_form.platform.label())
+                        .selected_text(
+                            self.game_form
+                                .platform
+                                .map_or("All supported", |platform| platform.label()),
+                        )
                         .width(126.0)
                         .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.game_form.platform,
+                                None,
+                                "All supported",
+                            );
                             for platform in Platform::all() {
                                 ui.selectable_value(
                                     &mut self.game_form.platform,
-                                    *platform,
+                                    Some(*platform),
                                     platform.label(),
                                 );
                             }
@@ -1709,28 +1794,12 @@ impl SteamPressApp {
                     );
                 });
                 ui.add_space(2.0);
-                if primary_button(ui, palette, icons::PLUS, "Add game", true).clicked() {
-                    let appid = self.game_form.appid.trim();
-                    if appid.parse::<u64>().map(|value| value > 0).unwrap_or(false) {
-                        let job = GameJob::new(self.game_form.platform, appid).with_branch(
-                            self.game_form.branch.clone(),
-                            self.game_form.branch_password.clone(),
-                        );
-                        if self.game_queue.push(job) {
-                            self.game_form.appid.clear();
-                            self.game_form.branch_password.clear();
-                            self.game_search.clear();
-                            self.game_search_results.clear();
-                            self.game_search_error = None;
-                            self.error = None;
-                            self.status_message = Some("Game added to the queue.".to_string());
-                            self.persist_queues();
-                        } else {
-                            self.error = Some("That job is already queued.".to_string());
-                        }
-                    } else {
-                        self.error = Some("Enter a valid numeric App ID.".to_string());
-                    }
+                let looking_up = self.platform_lookup.is_some();
+                if primary_button(ui, palette, icons::PLUS, "Add game", !looking_up).clicked() {
+                    self.add_game();
+                }
+                if looking_up {
+                    ui.spinner();
                 }
             });
         });
@@ -2581,6 +2650,7 @@ impl SteamPressApp {
 
         self.poll();
         self.poll_game_search();
+        self.poll_platform_lookup();
         self.poll_qr_login();
         self.poll_update(context);
         if !self.update_started {
@@ -2648,6 +2718,7 @@ impl SteamPressApp {
         if self.running
             || self.searching_games
             || self.qr_login.is_some()
+            || self.platform_lookup.is_some()
             || self.update.checking
             || self.update.installing
         {
@@ -3248,6 +3319,36 @@ mod tests {
         assert!(app.pack_options().is_err());
         app.login.password = "typed".to_string();
         assert!(!app.pack_options().unwrap().credentials.qr_session);
+    }
+
+    #[test]
+    fn all_supported_systems_become_separate_jobs() {
+        let mut app = test_app("all-platforms");
+        app.game_queue.push(GameJob::new(Platform::Linux64, "10"));
+        let (sender, receiver) = mpsc::channel();
+        app.platform_lookup = Some(PlatformLookup {
+            form: GameForm {
+                appid: "10".to_string(),
+                platform: None,
+                ..GameForm::default()
+            },
+            receiver,
+        });
+        app.poll_platform_lookup();
+        assert!(app.platform_lookup.is_some());
+        sender
+            .send(Ok(vec![Platform::Win64, Platform::Linux64, Platform::Mac]))
+            .unwrap();
+        app.poll_platform_lookup();
+        assert!(app.platform_lookup.is_none());
+        let queued: Vec<_> = app
+            .game_queue
+            .jobs()
+            .iter()
+            .map(|job| job.platform)
+            .collect();
+        // Linux was already queued.
+        assert_eq!(queued, [Platform::Linux64, Platform::Win64, Platform::Mac]);
     }
 
     #[test]

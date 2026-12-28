@@ -420,9 +420,14 @@ pub fn import_local_with_info(
         .template
         .as_ref()
         .and_then(|path| fs::read_to_string(path).ok());
+    let release = template::Release {
+        output_dir: &output_dir,
+        records_dir: &options.paths.releases_dir(),
+        stem: &naming::release_stem(&name, &build_id, &options.branch),
+        archive: &stem,
+    };
     template::write_info_files(
-        &output_dir,
-        &stem,
+        &release,
         &data,
         options.settings.upload_crew_mode,
         custom_template.as_deref(),
