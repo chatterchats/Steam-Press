@@ -297,7 +297,7 @@ fn check_availability(
     if refused.is_empty() {
         return Ok(());
     }
-    Err(DownloadError::Failed(format!(
+    Err(DownloadError::NotOffered(format!(
         "Steam does not offer the {} build to this account (depots {})",
         request.platform.label(),
         refused.join(", ")
@@ -333,6 +333,12 @@ fn classify_failure(output: CommandOutput) -> DownloadError {
         || text.contains("2 factor auth code")
     {
         DownloadError::SteamGuardRequired
+    } else if output
+        .output
+        .lines()
+        .any(|line| line.contains("App ") && line.contains("is not available from this account"))
+    {
+        DownloadError::NoSubscription
     } else {
         DownloadError::Failed(format!("DepotDownloader exited with code {}", output.code))
     }

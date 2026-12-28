@@ -78,8 +78,8 @@ pub fn manifests_in(directory: &Path) -> io::Result<Vec<(String, String)>> {
     Ok(found)
 }
 
-/// `depotcache` directories of the usual Steam installations.
-pub fn steam_depotcaches() -> Vec<PathBuf> {
+/// Where Steam is usually installed.
+pub(crate) fn steam_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
         for relative in [
@@ -96,6 +96,11 @@ pub fn steam_depotcaches() -> Vec<PathBuf> {
         roots.push(PathBuf::from(programs).join("Steam"));
     }
     roots
+}
+
+/// `depotcache` directories of the usual Steam installations.
+pub fn steam_depotcaches() -> Vec<PathBuf> {
+    steam_roots()
         .into_iter()
         .map(|root| root.join("depotcache"))
         .filter(|cache| cache.is_dir())
@@ -277,6 +282,36 @@ impl Inventory {
         }
         unexpected.sort();
         Ok(unexpected)
+    }
+
+    /// Lets the programs of the game run. Many manifests do not say which files
+    /// are programs, and the downloaders then leave them as plain files.
+    #[cfg(unix)]
+    pub fn allow_programs(&self, root: &Path) -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        for (path, entry) in &self.entries {
+            if !matches!(entry, Entry::File { .. }) {
+                continue;
+            }
+            let file = root.join(path);
+            let mut start = [0u8; 2];
+            let script = File::open(&file)?.read_exact(&mut start).is_ok() && &start == b"#!";
+            let native = matches!(
+                executable_platform(&file, path),
+                Ok(Some(Platform::Linux64 | Platform::Linux32 | Platform::Mac))
+            );
+            if script || native {
+                let mut permissions = fs::metadata(&file)?.permissions();
+                permissions.set_mode(permissions.mode() | 0o111);
+                fs::set_permissions(&file, permissions)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    pub fn allow_programs(&self, _root: &Path) -> io::Result<()> {
+        Ok(())
     }
 
     /// Platforms with at least one official game executable.

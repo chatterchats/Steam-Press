@@ -71,6 +71,8 @@ pub enum Command {
         #[command(subcommand)]
         action: LibraryAction,
     },
+    /// Put an archived game back into a Steam library.
+    Restore(RestoreArgs),
     /// Render release notes.
     Template {
         #[command(subcommand)]
@@ -126,14 +128,18 @@ pub enum OsSelection {
 }
 
 impl OsSelection {
-    pub fn platforms(self, appid: &str) -> Result<Vec<Platform>, String> {
+    pub fn platforms(
+        self,
+        appid: &str,
+        lookup: &steam_press_core::downloader::steamcmd::Lookup,
+    ) -> Result<Vec<Platform>, String> {
         Ok(vec![match self {
             Self::Win64 => Platform::Win64,
             Self::Win32 => Platform::Win32,
             Self::Lin64 => Platform::Linux64,
             Self::Lin32 => Platform::Linux32,
             Self::Macos => Platform::Mac,
-            Self::All => return steam_press_core::steam::fetch_platforms(appid),
+            Self::All => return steam_press_core::steam::fetch_platforms(appid, lookup),
         }])
     }
 }
@@ -231,6 +237,9 @@ pub struct PackArgs {
     pub no_compress: bool,
     #[arg(long)]
     pub dry_run: bool,
+    /// Do not look for DLC published as separate apps.
+    #[arg(long)]
+    pub no_dlc: bool,
     /// Delete any previous work directory instead of resuming it.
     #[arg(long)]
     pub fresh: bool,
@@ -263,6 +272,29 @@ pub struct ImportArgs {
     pub no_compress: bool,
     #[arg(long)]
     pub fresh: bool,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct RestoreArgs {
+    /// App ID of an archived game, or path of a .7z or .rar archive.
+    pub target: String,
+    /// System to restore, when the game was archived for several.
+    #[arg(long, value_enum)]
+    pub os: Option<OsArg>,
+    #[arg(long, default_value = "public")]
+    pub branch: String,
+    /// Steam library to use, when there are several.
+    #[arg(long, value_name = "DIR")]
+    pub library: Option<PathBuf>,
+    /// Password, when it is not the one of the settings.
+    #[arg(long)]
+    pub password: Option<String>,
+    /// Folder Steam uses for the game, when the archive does not tell.
+    #[arg(long, value_name = "NAME")]
+    pub install_dir: Option<String>,
+    /// Do not ask for confirmation.
+    #[arg(short, long)]
+    pub yes: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -321,12 +353,21 @@ pub enum WorkshopAction {
     },
 }
 
-#[derive(Debug, Clone, Copy, Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 pub enum LibraryAction {
     /// Show the archived games and the result of the last check.
     List,
     /// Ask Steam whether the archived games changed.
     Check,
+    /// Unpack archives aside and compare every file with Steam's manifests.
+    /// Also reads the archives of steam-clean-backup.sh.
+    Verify {
+        /// App ID or path of a .7z or .rar archive; every game by default.
+        target: Option<String>,
+        /// Password, when it is not the one of the settings.
+        #[arg(long)]
+        password: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]

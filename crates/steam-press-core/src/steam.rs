@@ -1,5 +1,6 @@
 //! Steam app metadata from `api.steamcmd.net` and the public store API.
 
+use crate::downloader::steamcmd::{self, Lookup};
 use crate::platform::Platform;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -14,7 +15,7 @@ const STORE_URL: &str = "https://store.steampowered.com/api/appdetails";
 const SEARCH_URL: &str = "https://store.steampowered.com/api/storesearch";
 const USER_AGENT: &str = "SteamPress/0.5";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DepotEntry {
     pub depot_id: String,
     pub name: String,
@@ -82,7 +83,7 @@ const APP_INFO_LIFETIME: Duration = Duration::from_secs(60);
 
 static APP_INFO: Mutex<Option<HashMap<String, (Instant, String)>>> = Mutex::new(None);
 
-fn app_info_text(appid: &str) -> Result<String, StateError> {
+fn app_info_text(appid: &str, lookup: &Lookup) -> Result<String, StateError> {
     if let Ok(mut cache) = APP_INFO.lock() {
         let cache = cache.get_or_insert_default();
         cache.retain(|_, (fetched, _)| fetched.elapsed() < APP_INFO_LIFETIME);
@@ -90,7 +91,9 @@ fn app_info_text(appid: &str) -> Result<String, StateError> {
             return Ok(text.clone());
         }
     }
-    let text = get_text(&format!("{INFO_URL}/{appid}"))?;
+    let text = complete_app_info(appid, get_text(&format!("{INFO_URL}/{appid}"))?, || {
+        steamcmd::app_info(lookup, appid)
+    });
     if let Ok(mut cache) = APP_INFO.lock() {
         let entry = (Instant::now(), text.clone());
         cache
@@ -98,6 +101,28 @@ fn app_info_text(appid: &str) -> Result<String, StateError> {
             .insert(appid.to_string(), entry);
     }
     Ok(text)
+}
+
+/// Why the builds of an app are unknown, kept next to its public metadata.
+const LOOKUP_ERROR: &str = "_steam_press_error";
+
+/// The public service has no builds or depots for some apps. SteamCMD does.
+fn complete_app_info(
+    appid: &str,
+    text: String,
+    lookup: impl FnOnce() -> Result<Value, String>,
+) -> String {
+    let Ok(mut app) = app_object(appid, &text) else {
+        return text;
+    };
+    if app.pointer("/depots/branches").is_some() {
+        return text;
+    }
+    match lookup() {
+        Ok(found) => app = found,
+        Err(error) => app[LOOKUP_ERROR] = Value::String(error),
+    }
+    serde_json::json!({"status": "success", "data": {appid: app}}).to_string()
 }
 
 fn get_text(url: &str) -> Result<String, StateError> {
@@ -157,6 +182,39 @@ fn app_object(appid: &str, json: &str) -> Result<Value, String> {
         .and_then(|data| data.get_mut(appid))
         .map(Value::take)
         .ok_or_else(|| format!("no appinfo data for {appid}"))
+}
+
+/// Everything Steam publishes about an app.
+pub(crate) fn fetch_app(appid: &str, lookup: &Lookup) -> Result<Value, String> {
+    app_object(appid, &app_info_text(appid, lookup)?)
+}
+
+/// Games can have hundreds of DLC, whose list of depots seldom changes.
+const DLC_LIFETIME: Duration = Duration::from_secs(60 * 60);
+
+static DLC_INFO: Mutex<Option<HashMap<String, (Instant, Value)>>> = Mutex::new(None);
+
+/// Public metadata of a DLC. Most have no depots, which is not worth asking
+/// SteamCMD about.
+pub(crate) fn fetch_dlc(appid: &str) -> Result<Value, StateError> {
+    if let Ok(mut cache) = DLC_INFO.lock() {
+        let cache = cache.get_or_insert_default();
+        cache.retain(|_, (fetched, _)| fetched.elapsed() < DLC_LIFETIME);
+        if let Some((_, app)) = cache.get(appid) {
+            return Ok(app.clone());
+        }
+    }
+    // Requests are spread to stay clear of the service's limit.
+    std::thread::sleep(Duration::from_millis(300));
+    let text = get_text(&format!("{INFO_URL}/{appid}"))?;
+    let app = app_object(appid, &text).map_err(StateError::Invalid)?;
+    if let Ok(mut cache) = DLC_INFO.lock() {
+        let entry = (Instant::now(), app.clone());
+        cache
+            .get_or_insert_default()
+            .insert(appid.to_string(), entry);
+    }
+    Ok(app)
 }
 
 /// Splits an `oslist` value.
@@ -221,7 +279,13 @@ pub fn parse_branch_state(appid: &str, branch: &str, json: &str) -> Result<Branc
         .and_then(|depots| depots.get("branches")?.get(branch)?.get("buildid"))
         .and_then(number_or_string)
         .filter(|build| !build.is_empty())
-        .ok_or_else(|| format!("the branch {branch} no longer exists"))?;
+        .ok_or_else(|| match app.get(LOOKUP_ERROR).and_then(Value::as_str) {
+            Some(error) => format!(
+                "the public metadata of {appid} has no build, and SteamCMD could not \
+                 provide it: {error}"
+            ),
+            None => format!("the branch {branch} does not exist"),
+        })?;
     let depots = app
         .get("depots")
         .and_then(Value::as_object)
@@ -244,8 +308,12 @@ pub fn parse_branch_state(appid: &str, branch: &str, json: &str) -> Result<Branc
     Ok(BranchState { build_id, depots })
 }
 
-pub fn fetch_branch_state(appid: &str, branch: &str) -> Result<BranchState, StateError> {
-    let text = app_info_text(appid)?;
+pub fn fetch_branch_state(
+    appid: &str,
+    branch: &str,
+    lookup: &Lookup,
+) -> Result<BranchState, StateError> {
+    let text = app_info_text(appid, lookup)?;
     parse_branch_state(appid, branch, &text).map_err(StateError::Invalid)
 }
 
@@ -296,9 +364,9 @@ pub fn parse_platforms(appid: &str, json: &str) -> Result<Vec<Platform>, String>
     Ok(platforms)
 }
 
-pub fn fetch_platforms(appid: &str) -> Result<Vec<Platform>, String> {
+pub fn fetch_platforms(appid: &str, lookup: &Lookup) -> Result<Vec<Platform>, String> {
     let appid = appid.trim();
-    parse_platforms(appid, &app_info_text(appid)?)
+    parse_platforms(appid, &app_info_text(appid, lookup)?)
 }
 
 pub fn parse_app_info(appid: &str, branch: &str, json: &str) -> Result<AppInfo, String> {
@@ -435,8 +503,8 @@ pub fn parse_app_info(appid: &str, branch: &str, json: &str) -> Result<AppInfo, 
     })
 }
 
-pub fn fetch_app_info(appid: &str, branch: &str) -> Result<AppInfo, String> {
-    let body = app_info_text(appid)?;
+pub fn fetch_app_info(appid: &str, branch: &str, lookup: &Lookup) -> Result<AppInfo, String> {
+    let body = app_info_text(appid, lookup)?;
     parse_app_info(appid, branch, &body)
 }
 
@@ -541,6 +609,29 @@ pub fn normalize_https(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steamcmd_completes_metadata_without_builds() {
+        let public = r#"{"status":"success","data":{"10":{"common":{"name":"Game"}}}}"#;
+        let text = complete_app_info("10", public.to_string(), || {
+            Ok(serde_json::json!({
+                "common": {"name": "Game"},
+                "depots": {"branches": {"public": {"buildid": "42"}}},
+            }))
+        });
+        assert_eq!(
+            parse_app_info("10", "public", &text).unwrap().build_id,
+            "42"
+        );
+        // What it provides is enough on its own.
+        let same = complete_app_info("10", text.clone(), || panic!("not needed"));
+        assert_eq!(same, text);
+
+        let text = complete_app_info("10", public.to_string(), || Err("offline".into()));
+        assert_eq!(parse_app_info("10", "public", &text).unwrap().name, "Game");
+        let error = parse_branch_state("10", "public", &text).unwrap_err();
+        assert!(error.ends_with("could not provide it: offline"), "{error}");
+    }
 
     #[test]
     fn parses_balatro_appinfo() {

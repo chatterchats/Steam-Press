@@ -4,6 +4,8 @@ use crate::acf::{self, AcfDepot, AcfJob, SharedDepot};
 use crate::archive;
 use crate::config::{Paths, Settings};
 use crate::depots::DepotNames;
+use crate::dlc;
+use crate::downloader::steamcmd::Lookup;
 use crate::downloader::{
     self, process, Credentials, DownloadError, DownloadReport, DownloadRequest, DownloaderKind,
 };
@@ -34,6 +36,7 @@ pub struct Preflight {
     pub build_time: Option<DateTime<Utc>>,
     pub depots: Vec<DepotEntry>,
     pub store: Option<StoreInfo>,
+    pub dlc: Vec<dlc::Candidate>,
 }
 
 pub type PreflightFn = Arc<dyn Fn(&GameJob) -> Result<Preflight, PipelineError> + Send + Sync>;
@@ -80,6 +83,8 @@ pub struct PackOutcome {
     pub build_id: String,
     pub build_time: Option<DateTime<Utc>>,
     pub depots: Vec<DepotEntry>,
+    /// What became of each DLC, when the game was downloaded.
+    pub dlc: Vec<dlc::Outcome>,
     pub duration: Duration,
 }
 
@@ -141,6 +146,9 @@ struct Checkpoint {
     version: u32,
     stage: CheckpointStage,
     content_dir: PathBuf,
+    /// Absent until the DLC were handled.
+    #[serde(default)]
+    dlc: Option<Vec<dlc::Outcome>>,
 }
 
 fn checkpoint_path(work_dir: &Path) -> PathBuf {
@@ -154,11 +162,22 @@ fn read_checkpoint(work_dir: &Path) -> Option<(CheckpointStage, PathBuf)> {
         .map(|checkpoint| (checkpoint.stage, checkpoint.content_dir))
 }
 
-fn write_checkpoint(work_dir: &Path, stage: CheckpointStage, content_dir: &Path) -> io::Result<()> {
+fn read_dlc_outcomes(work_dir: &Path) -> Option<Vec<dlc::Outcome>> {
+    let text = fs::read_to_string(checkpoint_path(work_dir)).ok()?;
+    serde_json::from_str::<Checkpoint>(&text).ok()?.dlc
+}
+
+fn write_checkpoint(
+    work_dir: &Path,
+    stage: CheckpointStage,
+    content_dir: &Path,
+    dlc: Option<&[dlc::Outcome]>,
+) -> io::Result<()> {
     let text = serde_json::to_string(&Checkpoint {
         version: checkpoint_format_version(),
         stage,
         content_dir: content_dir.to_path_buf(),
+        dlc: dlc.map(<[_]>::to_vec),
     })
     .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     fs::write(checkpoint_path(work_dir), text)
@@ -215,7 +234,8 @@ pub struct Packer {
 
 impl Packer {
     pub fn new(options: PackOptions) -> Self {
-        Self::with_preflight(options, Arc::new(fetch_preflight))
+        let lookup = Lookup::new(&options.settings, &options.credentials);
+        Self::with_preflight(options, Arc::new(move |job| fetch_preflight(job, &lookup)))
     }
 
     pub fn with_preflight(options: PackOptions, preflight: PreflightFn) -> Self {
@@ -256,7 +276,14 @@ impl Packer {
             job.platform,
             &job.branch,
         );
-        let output_dir = self.options.settings.output_dir(&self.options.paths);
+        let output_root = self.options.settings.output_dir(&self.options.paths);
+        let output_dir = archive::game_directory(
+            &output_root,
+            &preflight.name,
+            &job.appid,
+            &stem,
+            self.options.settings.compressor,
+        );
         let output = archive::archive_path(&output_dir, &stem, self.options.settings.compressor);
         let status =
             if archive::archive_exists(&output_dir, &stem, self.options.settings.compressor) {
@@ -272,6 +299,7 @@ impl Packer {
             build_id: preflight.build_id,
             build_time: preflight.build_time,
             depots: preflight.depots,
+            dlc: Vec::new(),
             duration: started.elapsed(),
         }
     }
@@ -286,7 +314,7 @@ impl Packer {
             message: "Fetching Steam metadata".to_string(),
         });
 
-        let preflight = match (self.preflight)(job) {
+        let mut preflight = match (self.preflight)(job) {
             Ok(preflight) => preflight,
             Err(error) => return self.failed(job, "", started, &sink, error.to_string()),
         };
@@ -297,9 +325,16 @@ impl Packer {
             job.platform,
             &job.branch,
         );
-        let output_dir = self.options.settings.output_dir(&self.options.paths);
+        let output_root = self.options.settings.output_dir(&self.options.paths);
+        let output_dir = archive::game_directory(
+            &output_root,
+            &preflight.name,
+            &job.appid,
+            &stem,
+            self.options.settings.compressor,
+        );
 
-        if let Err(error) = fs::create_dir_all(&output_dir) {
+        if let Err(error) = fs::create_dir_all(&output_root) {
             return self.failed(
                 job,
                 &stem,
@@ -318,6 +353,7 @@ impl Packer {
                 stem: &naming::release_stem(&preflight.name, &preflight.build_id, &job.branch),
                 archive: &stem,
                 known_depots: &[],
+                dlc_depots: &[],
             };
             let notes = if self.options.dry_run {
                 Ok(Vec::new())
@@ -347,6 +383,7 @@ impl Packer {
                 build_id: preflight.build_id,
                 build_time: preflight.build_time,
                 depots: preflight.depots,
+                dlc: Vec::new(),
                 duration: started.elapsed(),
             };
         }
@@ -362,6 +399,7 @@ impl Packer {
                 build_id: preflight.build_id,
                 build_time: preflight.build_time,
                 depots: preflight.depots,
+                dlc: Vec::new(),
                 duration: started.elapsed(),
             };
         }
@@ -404,7 +442,7 @@ impl Packer {
         }
 
         if let Err(message) =
-            check_disk_space(&self.options.settings, &preflight, &work_dir, &output_dir)
+            check_disk_space(&self.options.settings, &preflight, &work_dir, &output_root)
         {
             return self.failed(job, &stem, started, &sink, message);
         }
@@ -427,6 +465,25 @@ impl Packer {
             }
             checkpoint = None;
         }
+        let request = DownloadRequest {
+            appid: job.appid.clone(),
+            platform: job.platform,
+            branch: job.branch.clone(),
+            branch_password: if job.branch_password.trim().is_empty() {
+                None
+            } else {
+                Some(job.branch_password.clone())
+            },
+            credentials: self.options.credentials.clone(),
+            work_dir: work_dir.clone(),
+            install_dir: Some(install_dir_name(&preflight)),
+            // The engine selects the depots of the platform and language;
+            // the metadata lists those of every platform. The builds it
+            // picked are compared with the metadata afterwards.
+            depots: Vec::new(),
+            validate: true,
+            steam_guard_code: self.options.steam_guard_code.clone(),
+        };
         let report = if let Some((CheckpointStage::Downloaded, content_dir)) = &checkpoint {
             sink.emit(PackEvent::Log(
                 "Download already complete; skipping the download stage".to_string(),
@@ -463,26 +520,6 @@ impl Packer {
                 }
             }
 
-            let request = DownloadRequest {
-                appid: job.appid.clone(),
-                platform: job.platform,
-                branch: job.branch.clone(),
-                branch_password: if job.branch_password.trim().is_empty() {
-                    None
-                } else {
-                    Some(job.branch_password.clone())
-                },
-                credentials: self.options.credentials.clone(),
-                work_dir: work_dir.clone(),
-                install_dir: Some(install_dir_name(&preflight)),
-                // The engine selects the depots of the platform and language;
-                // the metadata lists those of every platform. The builds it
-                // picked are compared with the metadata afterwards.
-                depots: Vec::new(),
-                validate: true,
-                steam_guard_code: self.options.steam_guard_code.clone(),
-            };
-
             let report = match downloader.download(&request, &sink) {
                 Ok(report) => report,
                 Err(DownloadError::Cancelled) => {
@@ -490,13 +527,46 @@ impl Packer {
                 }
                 Err(error) => return self.failed(job, &stem, started, &sink, error.to_string()),
             };
-            if let Err(error) =
-                write_checkpoint(&work_dir, CheckpointStage::Downloaded, &report.content_dir)
-            {
+            if let Err(error) = write_checkpoint(
+                &work_dir,
+                CheckpointStage::Downloaded,
+                &report.content_dir,
+                None,
+            ) {
                 sink.emit(PackEvent::Log(format!("Checkpoint warning: {error}")));
             }
             report
         };
+
+        let dlc = match read_dlc_outcomes(&work_dir) {
+            Some(outcomes) => outcomes,
+            // Too late to add files to a game that is already prepared.
+            None if matches!(checkpoint, Some((CheckpointStage::Normalized, _))) => Vec::new(),
+            None if !self.options.settings.include_dlc => Vec::new(),
+            None => match self.acquire_dlc(job, &preflight, &request, &report, &sink) {
+                Ok(outcomes) => {
+                    if let Err(error) = write_checkpoint(
+                        &work_dir,
+                        CheckpointStage::Downloaded,
+                        &report.content_dir,
+                        Some(&outcomes),
+                    ) {
+                        sink.emit(PackEvent::Log(format!("Checkpoint warning: {error}")));
+                    }
+                    outcomes
+                }
+                Err(_) => return self.cancelled(job, stem, started, preflight, &sink),
+            },
+        };
+        for depot in dlc.iter().flat_map(|dlc| &dlc.depots) {
+            if !preflight
+                .depots
+                .iter()
+                .any(|known| known.depot_id == depot.depot_id)
+            {
+                preflight.depots.push(depot.clone());
+            }
+        }
 
         sink.emit(PackEvent::Stage {
             job: label.clone(),
@@ -509,7 +579,9 @@ impl Packer {
             if let Err(error) = normalize_content(&report.content_dir, &work_dir, &temp) {
                 return self.failed(job, &stem, started, &sink, format!("cleanup: {error}"));
             }
-            if let Err(error) = write_checkpoint(&work_dir, CheckpointStage::Normalized, &temp) {
+            if let Err(error) =
+                write_checkpoint(&work_dir, CheckpointStage::Normalized, &temp, Some(&dlc))
+            {
                 sink.emit(PackEvent::Log(format!("Checkpoint warning: {error}")));
             }
         }
@@ -525,7 +597,9 @@ impl Packer {
                 return self.cancelled(job, stem, started, preflight, &sink);
             }
             Err(VerifyError::Failed(message)) => {
-                if let Err(error) = write_checkpoint(&work_dir, CheckpointStage::Rejected, &temp) {
+                if let Err(error) =
+                    write_checkpoint(&work_dir, CheckpointStage::Rejected, &temp, None)
+                {
                     sink.emit(PackEvent::Log(format!("Checkpoint warning: {error}")));
                 }
                 return self.failed(
@@ -732,6 +806,11 @@ impl Packer {
                 .iter()
                 .map(|depot| depot.depot_id.clone())
                 .collect::<Vec<_>>(),
+            dlc_depots: &dlc
+                .iter()
+                .flat_map(|dlc| &dlc.depots)
+                .map(|depot| depot.depot_id.clone())
+                .collect::<Vec<_>>(),
         };
         let info_files = match template::write_info_files(
             &release,
@@ -760,8 +839,87 @@ impl Packer {
             build_id,
             build_time: preflight.build_time,
             depots,
+            dlc,
             duration: started.elapsed(),
         }
+    }
+
+    /// Only fails when cancelled.
+    fn acquire_dlc(
+        &self,
+        job: &GameJob,
+        preflight: &Preflight,
+        request: &DownloadRequest,
+        report: &DownloadReport,
+        sink: &EventSink,
+    ) -> Result<Vec<dlc::Outcome>, DownloadError> {
+        if preflight.dlc.is_empty() {
+            return Ok(Vec::new());
+        }
+        sink.emit(PackEvent::Stage {
+            job: job.encode(),
+            stage: Stage::Download,
+            message: format!("Looking for {} DLC", preflight.dlc.len()),
+        });
+        let kind = self.options.downloader_kind;
+        let game = dlc::Game {
+            appid: &job.appid,
+            request,
+            folder: &report
+                .content_dir
+                .join("common")
+                .join(install_dir_name(preflight)),
+            single_depots: kind == DownloaderKind::DepotDownloader,
+            disk_margin: self
+                .options
+                .settings
+                .disk_margin_mb
+                .saturating_mul(1024 * 1024),
+        };
+        // Asking again after a refused sign-in would only get the account limited.
+        let mut refused: Option<DownloadError> = None;
+        let mut download = |request: &DownloadRequest| {
+            if let Some(error) = &refused {
+                return Err(error.clone());
+            }
+            let mut downloader = downloader::create(kind, &self.options.settings);
+            if let Ok(mut slot) = self.active_cancel.lock() {
+                *slot = Some(downloader.cancel_token());
+                if self.cancel.is_cancelled() {
+                    downloader.cancel();
+                }
+            }
+            let result = downloader.download(request, sink);
+            if let Err(
+                error @ (DownloadError::SteamGuardRequired
+                | DownloadError::InvalidCredentials
+                | DownloadError::RateLimited),
+            ) = &result
+            {
+                refused = Some(error.clone());
+            }
+            result
+        };
+        let unreachable = std::cell::RefCell::new(None);
+        let fetch = |appid: &str| {
+            if let Some(error) = unreachable.borrow().as_ref() {
+                return Err(String::clone(error));
+            }
+            steam::fetch_dlc(appid).map_err(|error| {
+                if let steam::StateError::Unreachable(message) = &error {
+                    *unreachable.borrow_mut() = Some(message.clone());
+                }
+                error.to_string()
+            })
+        };
+        dlc::acquire(
+            &game,
+            &preflight.dlc,
+            &fetch,
+            &mut download,
+            &self.cancel,
+            sink,
+        )
     }
 
     fn custom_template(&self) -> Option<String> {
@@ -804,8 +962,16 @@ impl Packer {
     }
 }
 
-fn fetch_preflight(job: &GameJob) -> Result<Preflight, PipelineError> {
-    let info = steam::fetch_app_info(&job.appid, &job.branch).map_err(PipelineError::Steam)?;
+fn fetch_preflight(job: &GameJob, lookup: &Lookup) -> Result<Preflight, PipelineError> {
+    // Archives are named after the build, so it must be known. Steam can hide
+    // the branches that need a password.
+    if job.branch_password.trim().is_empty() {
+        steam::fetch_branch_state(&job.appid, &job.branch, lookup)
+            .map_err(|error| PipelineError::Steam(error.to_string()))?;
+    }
+    let info =
+        steam::fetch_app_info(&job.appid, &job.branch, lookup).map_err(PipelineError::Steam)?;
+    let app = steam::fetch_app(&job.appid, lookup).map_err(PipelineError::Steam)?;
     let store = steam::fetch_store_info(&job.appid).ok();
     Ok(Preflight {
         appid: info.appid,
@@ -815,6 +981,7 @@ fn fetch_preflight(job: &GameJob) -> Result<Preflight, PipelineError> {
         build_time: info.build_time,
         depots: info.depots,
         store,
+        dlc: dlc::candidates(&job.appid, job.platform, &app),
     })
 }
 
@@ -827,6 +994,7 @@ fn failed_outcome(stem: String, started: Instant, status: PackStatus) -> PackOut
         build_id: String::new(),
         build_time: None,
         depots: Vec::new(),
+        dlc: Vec::new(),
         duration: started.elapsed(),
     }
 }
@@ -840,6 +1008,7 @@ fn cancelled_outcome(stem: String, started: Instant, preflight: Preflight) -> Pa
         build_id: preflight.build_id,
         build_time: preflight.build_time,
         depots: preflight.depots,
+        dlc: Vec::new(),
         duration: started.elapsed(),
     }
 }
@@ -858,6 +1027,8 @@ pub(crate) fn compress_directory(
     cancel: &CancellationToken,
     sink: &EventSink,
 ) -> Result<CompressOutcome, PipelineError> {
+    fs::create_dir_all(output_dir)
+        .map_err(|error| PipelineError::Io(format!("output directory: {error}")))?;
     if settings.skip_compression {
         let target = output_dir.join(stem);
         if target.exists() {
@@ -1148,21 +1319,33 @@ mod tests {
                 shared_owner: None,
             }],
             store: None,
+            dlc: Vec::new(),
         })
     }
 
     #[test]
     fn skips_when_archive_already_exists() {
-        let dir = temp_dir("pack-skip");
-        fs::write(dir.join("Balatro.Build.18674832.Linux64.public.7z"), b"x").unwrap();
-        let packer =
-            Packer::with_preflight(PackOptions::for_tests(dir), Arc::new(fixture_preflight));
-        let outcome = packer.run(
-            &GameJob::new(Platform::Linux64, "2379780"),
-            EventSink::noop(),
-        );
-        assert!(matches!(outcome.status, PackStatus::Skipped));
-        assert_eq!(outcome.stem, "Balatro.Build.18674832.Linux64.public");
+        // In the folder of the game, or where older versions put it.
+        for folder in ["Balatro-2379780", ""] {
+            let dir = temp_dir("pack-skip").join(folder);
+            fs::create_dir_all(&dir).unwrap();
+            let archive = dir.join("Balatro.Build.18674832.Linux64.public.7z");
+            fs::write(&archive, b"x").unwrap();
+            let root = if folder.is_empty() {
+                dir.as_path()
+            } else {
+                dir.parent().unwrap()
+            };
+            let packer =
+                Packer::with_preflight(PackOptions::for_tests(root), Arc::new(fixture_preflight));
+            let outcome = packer.run(
+                &GameJob::new(Platform::Linux64, "2379780"),
+                EventSink::noop(),
+            );
+            assert!(matches!(outcome.status, PackStatus::Skipped));
+            assert_eq!(outcome.stem, "Balatro.Build.18674832.Linux64.public");
+            assert_eq!(outcome.output, Some(archive));
+        }
     }
 
     #[test]
@@ -1176,7 +1359,7 @@ mod tests {
         assert!(outcome
             .output
             .unwrap()
-            .ends_with("Balatro.Build.18674832.Linux64.public.7z"));
+            .ends_with("Balatro-2379780/Balatro.Build.18674832.Linux64.public.7z"));
     }
 
     #[test]
@@ -1195,7 +1378,13 @@ mod tests {
     #[test]
     fn checkpoints_round_trip_in_the_work_directory() {
         let dir = temp_dir("pack-checkpoint");
-        write_checkpoint(&dir, CheckpointStage::Downloaded, &dir.join("steamapps")).unwrap();
+        write_checkpoint(
+            &dir,
+            CheckpointStage::Downloaded,
+            &dir.join("steamapps"),
+            None,
+        )
+        .unwrap();
         let (stage, content) = read_checkpoint(&dir).unwrap();
         assert_eq!(stage, CheckpointStage::Downloaded);
         assert_eq!(content, dir.join("steamapps"));
@@ -1253,7 +1442,7 @@ mod tests {
             &work.join("depotcache"),
             &[ManifestFile::File("game.bin", b"game")],
         );
-        write_checkpoint(&work, CheckpointStage::Downloaded, &steamapps).unwrap();
+        write_checkpoint(&work, CheckpointStage::Downloaded, &steamapps, None).unwrap();
 
         let mut options = PackOptions::for_tests(&dir);
         options.settings.skip_compression = true;

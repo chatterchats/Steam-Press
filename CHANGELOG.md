@@ -15,9 +15,20 @@ All notable changes are documented here. The format follows
 - Library of archived games, in the GUI and with `steam-press library list`. It
   compares them with Steam once a day while the GUI is open, or on demand
   (`steam-press library check`), and queues updates. A system only needs an
-  update when its own files changed.
+  update when its own files changed. "Ignore this update" hides one build, for
+  example when it cannot be downloaded; a newer build is announced again.
 - `--os all` for `pack` and `queue add`, and "All supported" in the GUI, make one
   archive per system the game supports. 64-bit builds are preferred.
+- DLC published as separate apps are downloaded with DepotDownloader and added to
+  the game, once verified and free of conflicts. `pack` tells what became of each
+  DLC. Turn it off with `--no-dlc` or in Settings.
+- `steam-press library verify`, and "Verify" in the GUI, unpack an archive aside
+  and compare every file with the Steam manifests stored inside.
+- `steam-press restore`, and "Restore" in the GUI, put an archived game back into
+  a Steam library. Steam must be closed, every file is verified first, and an
+  installed game is never replaced.
+- The library lists the 7z archives of `steam-clean-backup.sh`, and can verify
+  and restore them.
 - Sign-in with a QR code: `steam-press login --qr`, or Settings > Steam account.
   No password is stored; DepotDownloader keeps the token and is selected
   automatically.
@@ -26,6 +37,9 @@ All notable changes are documented here. The format follows
 
 ### Changed
 
+- Each game has its own folder in the output directory, `<Game>-<appid>`, for its
+  archives, checksums and release notes. Archives already at the root are still
+  recognized and stay there.
 - One release notes file, `<Game>.Build.<build>.<branch>.txt`, describes every
   system of a build instead of one file per system: one title, and one spoiler
   with a block per system. It is refreshed even when an archive already exists.
@@ -37,6 +51,10 @@ All notable changes are documented here. The format follows
 
 ### Fixed
 
+- Games whose builds are missing from the public metadata service are looked up
+  with SteamCMD, which must remember the sign-in of the saved account
+  (`steamcmd +login <name> +quit`, once). When that fails too, or the branch does not
+  exist, `pack` stops (unless the branch has a password) instead of naming the archive `Build.Unknown`.
 - SteamCMD writes the game at the root of its install directory, so archives
   made with it contained no game files. They are now moved to
   `steamapps/common/<installdir>`.

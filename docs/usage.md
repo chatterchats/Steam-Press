@@ -87,7 +87,8 @@ steam-press pack --appid 2379780 --os win64 --compressor rar \
 steam-press pack --queue ~/.config/steam-press/queue.sspq --no-compress
 ```
 
-Nommage de sortie, identique à SuperSteamPacker :
+Chaque jeu a son dossier `<Jeu>-<appid>/` dans le répertoire de sortie. Nommage des
+archives, identique à SuperSteamPacker :
 
 ```
 <Jeu>.Build.<buildid>.<OS>.<branche>.7z

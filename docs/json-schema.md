@@ -40,7 +40,9 @@ produisent pas d'objet JSON, même avec `--json`.
 | `depots sync` | `count` |
 | `depots lookup` | `depotId`, `name` |
 | `depots list` | `count`, `depots[]` |
-| `pack` | `jobs[]` (`job`, `status`, `error`, `output`, `infoFiles`, `buildId`, `durationMs`, `depots[]`) |
+| `pack` | `jobs[]` (`job`, `status`, `error`, `output`, `infoFiles`, `buildId`, `durationMs`, `depots[]`, `dlc[]`) |
+| `restore` | `appId`, `name`, `folder`, `verifiedFiles`, `registered` |
+| `library verify` | `archives[]` (`archive`, `ok`, `verifiedFiles`, `error`) |
 | `template render` | `rendered` |
 | `library list/check` | `games[]` (`appId`, `name`, `branch`, `latestBuild`, `checkedAt`, `error`, `olderArchives`, `systems[]`) |
 | `import` | `job`, `status`, `output`, `manifest`, `copiedBytes`, `verifiedFiles`, `skippedFiles`, `durationMs` |

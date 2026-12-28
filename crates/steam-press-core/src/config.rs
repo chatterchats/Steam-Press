@@ -116,6 +116,8 @@ pub struct Settings {
     pub disk_margin_mb: u64,
     /// Look for newer builds of the archived games once a day.
     pub check_library: bool,
+    /// Also download the DLC published as separate apps.
+    pub include_dlc: bool,
 }
 
 impl Default for Settings {
@@ -140,6 +142,7 @@ impl Default for Settings {
             verify_archives: true,
             disk_margin_mb: 1024,
             check_library: true,
+            include_dlc: true,
         }
     }
 }
@@ -201,6 +204,9 @@ impl Settings {
         if ini.get("SSP", "checklibrary").is_some() {
             settings.check_library = flag(&ini, "checklibrary");
         }
+        if ini.get("SSP", "includedlc").is_some() {
+            settings.include_dlc = flag(&ini, "includedlc");
+        }
         if let Ok(margin) = text(&ini, "diskmarginmb").parse::<u64>() {
             settings.disk_margin_mb = margin;
         }
@@ -244,6 +250,11 @@ impl Settings {
             "SSP",
             "checklibrary",
             if self.check_library { "1" } else { "0" },
+        );
+        ini.set(
+            "SSP",
+            "includedlc",
+            if self.include_dlc { "1" } else { "0" },
         );
         ini.set("SSP", "diskmarginmb", &self.disk_margin_mb.to_string());
         ini.set("SSP", "key", &self.key);

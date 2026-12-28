@@ -1,7 +1,7 @@
 use crate::support;
 use crate::{
     Cli, Command, DepotsAction, DiffArgs, ImportArgs, InfoArgs, LibraryAction, LoginArgs, PackArgs,
-    QueueAction, SearchArgs, TemplateAction, WorkshopAction,
+    QueueAction, RestoreArgs, SearchArgs, TemplateAction, WorkshopAction,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -12,6 +12,7 @@ use steam_press_core::config;
 use steam_press_core::credentials::CredentialStore;
 use steam_press_core::depots::DepotNames;
 use steam_press_core::diff;
+use steam_press_core::downloader::steamcmd::Lookup;
 use steam_press_core::downloader::{self, Downloader};
 use steam_press_core::import::{self, ImportOptions, ImportOutcome};
 use steam_press_core::library::{self, LibraryGame};
@@ -20,6 +21,7 @@ use steam_press_core::queue::{
     load_game_queue, load_workshop_queue, save_game_queue, save_workshop_queue, GameJob,
     WorkshopJob,
 };
+use steam_press_core::restore::{self, SteamLibrary};
 use steam_press_core::template::{self, TemplateData};
 use steam_press_core::tooling;
 use steam_press_core::workshop::WorkshopPacker;
@@ -66,6 +68,12 @@ fn outcome_json(outcome: &PackOutcome) -> serde_json::Value {
             "manifestId": depot.manifest_id,
             "size": depot.size_bytes,
             "sharedOwner": depot.shared_owner,
+        })).collect::<Vec<_>>(),
+        "dlc": outcome.dlc.iter().map(|dlc| serde_json::json!({
+            "appId": dlc.appid,
+            "name": dlc.name,
+            "status": dlc.status.key(),
+            "detail": dlc.status.describe(),
         })).collect::<Vec<_>>(),
     })
 }
@@ -222,7 +230,8 @@ pub fn dispatch(cli: Cli) -> Result<ExitCode, String> {
         Command::Queue { action } => queue(&cli, action),
         Command::Pack(args) => pack(&cli, args),
         Command::Import(args) => import(&cli, args),
-        Command::Library { action } => library(&cli, *action),
+        Command::Restore(args) => restore_game(&cli, args),
+        Command::Library { action } => library(&cli, action),
         Command::Diff(args) => diff(&cli, args),
         Command::Workshop { action } => workshop(&cli, action),
         Command::Depots { action } => depots(&cli, action),
@@ -433,8 +442,9 @@ fn login_with_qr(
 }
 
 fn info(cli: &Cli, args: &InfoArgs) -> Result<ExitCode, String> {
-    let (_paths, _settings) = support::load_settings(cli)?;
-    let app = steam::fetch_app_info(&args.appid, &args.branch)?;
+    let (paths, settings) = support::load_settings(cli)?;
+    let lookup = Lookup::load(&paths, &settings);
+    let app = steam::fetch_app_info(&args.appid, &args.branch, &lookup)?;
     if cli.json {
         let store = steam::fetch_store_info(&args.appid).ok();
         print_json(info_json(&app, store.as_ref()))?;
@@ -559,7 +569,9 @@ fn queue(cli: &Cli, action: &QueueAction) -> Result<ExitCode, String> {
             let path = game_queue_file(cli, file);
             let mut load = load_game_queue(&path)?;
             let count = load.jobs.len();
-            for platform in os.platforms(appid)? {
+            let paths = support::paths(cli);
+            let lookup = Lookup::load(&paths, &config::Settings::load(&paths));
+            for platform in os.platforms(appid, &lookup)? {
                 let job = GameJob::new(platform, appid.clone())
                     .with_branch(branch.clone(), branch_password.clone().unwrap_or_default());
                 job.validate()?;
@@ -686,6 +698,9 @@ fn pack(cli: &Cli, args: &PackArgs) -> Result<ExitCode, String> {
     if skip_compression {
         settings.skip_compression = true;
     }
+    if args.no_dlc {
+        settings.include_dlc = false;
+    }
 
     let credentials = support::credentials(&paths, &settings, args.anonymous)?;
     let depot_names = support::depot_names(&paths);
@@ -695,7 +710,8 @@ fn pack(cli: &Cli, args: &PackArgs) -> Result<ExitCode, String> {
         jobs.extend(load_game_queue(file)?.jobs);
     }
     if let Some(appid) = &args.appid {
-        for platform in args.os.platforms(appid)? {
+        let lookup = Lookup::new(&settings, &credentials);
+        for platform in args.os.platforms(appid, &lookup)? {
             jobs.push(GameJob::new(platform, appid.clone()).with_branch(
                 args.branch.clone(),
                 args.branch_password.clone().unwrap_or_default(),
@@ -749,6 +765,14 @@ fn pack(cli: &Cli, args: &PackArgs) -> Result<ExitCode, String> {
                         outcome.status,
                         outcome.duration.as_secs_f32()
                     );
+                    for dlc in &outcome.dlc {
+                        println!(
+                            "  DLC {} {}: {}",
+                            dlc.appid,
+                            dlc.name,
+                            dlc.status.describe()
+                        );
+                    }
                 }
             }
             PackStatus::Failed(message) => {
@@ -853,6 +877,7 @@ fn library_json(games: &[LibraryGame]) -> serde_json::Value {
                         "directory": system.directory.display().to_string(),
                         "size": system.size,
                         "status": system.status.key(),
+                        "fromScript": system.from_script,
                     })
                 })
                 .collect();
@@ -871,13 +896,218 @@ fn library_json(games: &[LibraryGame]) -> serde_json::Value {
     serde_json::json!({"ok": true, "games": games})
 }
 
-fn library(cli: &Cli, action: LibraryAction) -> Result<ExitCode, String> {
+/// Directory and name of an archive given by its path.
+fn archive_file(file: &Path) -> Result<(PathBuf, String), String> {
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let stem = [".part1.rar", ".7z.001", ".rar", ".7z"]
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+        .ok_or("not a .7z or .rar archive")?;
+    let directory = std::path::absolute(file)
+        .map_err(|error| error.to_string())?
+        .parent()
+        .unwrap_or(Path::new("/"))
+        .to_path_buf();
+    Ok((directory, stem.to_string()))
+}
+
+fn restore_game(cli: &Cli, args: &RestoreArgs) -> Result<ExitCode, String> {
+    use std::io::IsTerminal;
+    let (paths, settings) = support::load_settings(cli)?;
+    if restore::steam_running() {
+        return Err("Steam is running; quit it completely, then try again".to_string());
+    }
+    let file = Path::new(&args.target);
+    let mut platform = args.os.map(Platform::from);
+    let (directory, archive) = if file.is_file() {
+        archive_file(file)?
+    } else {
+        let games = library::load(&paths, &settings);
+        let game = games
+            .iter()
+            .find(|game| game.appid == args.target && game.branch == args.branch)
+            .ok_or_else(|| {
+                format!(
+                    "no archive of {} (branch {}) in the library",
+                    args.target, args.branch
+                )
+            })?;
+        let wanted = platform.or(match game.systems.as_slice() {
+            [system] => Some(system.platform),
+            _ => None,
+        });
+        let system = game
+            .systems
+            .iter()
+            .find(|system| Some(system.platform) == wanted)
+            .ok_or_else(|| {
+                let systems: Vec<_> = game
+                    .systems
+                    .iter()
+                    .map(|system| system.platform.key())
+                    .collect();
+                format!("choose the system with --os: {}", systems.join(", "))
+            })?;
+        platform = Some(system.platform);
+        (system.directory.clone(), system.archive.clone())
+    };
+    let library = match &args.library {
+        Some(path) => SteamLibrary::open(path)?,
+        None => {
+            let mut libraries = restore::steam_libraries();
+            match libraries.len() {
+                0 => return Err("no Steam library found; give one with --library".to_string()),
+                1 => libraries.remove(0),
+                _ => {
+                    let list: Vec<_> = libraries
+                        .iter()
+                        .map(|library| format!("  {}", library.steamapps.display()))
+                        .collect();
+                    return Err(format!(
+                        "choose the Steam library with --library:\n{}",
+                        list.join("\n")
+                    ));
+                }
+            }
+        }
+    };
+    if !args.yes {
+        if cli.json || !std::io::stdin().is_terminal() {
+            return Err("confirm with --yes".to_string());
+        }
+        println!("Archive : {archive}");
+        println!(
+            "Library : {} ({:.1} GiB free)",
+            library.steamapps.display(),
+            library.free as f64 / f64::from(1u32 << 30)
+        );
+        let answer = support::prompt("Restore this game? [y/N] ")?;
+        if !matches!(answer.to_lowercase().as_str(), "y" | "yes") {
+            return Err("nothing was restored".to_string());
+        }
+    }
+    let request = restore::Request {
+        settings: &settings,
+        directory: &directory,
+        archive: &archive,
+        password: args.password.as_deref(),
+        appid: (!file.is_file()).then_some(args.target.as_str()),
+        library: &library,
+        install_dir: args.install_dir.as_deref(),
+    };
+    let restored = restore::restore(
+        &request,
+        &steam_press_core::events::CancellationToken::new(),
+        &|message| {
+            if !cli.json {
+                eprintln!("{message}...");
+            }
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    if cli.json {
+        print_json(serde_json::json!({
+            "ok": true,
+            "appId": restored.appid,
+            "name": restored.name,
+            "folder": restored.folder.display().to_string(),
+            "verifiedFiles": restored.files,
+            "registered": restored.registered,
+        }))?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!(
+        "{} restored: {} files in {}",
+        restored.name,
+        restored.files,
+        restored.folder.display()
+    );
+    println!("{}", restored.next_step(platform));
+    Ok(ExitCode::SUCCESS)
+}
+
+fn verify_archives(
+    cli: &Cli,
+    paths: &config::Paths,
+    settings: &config::Settings,
+    games: &[LibraryGame],
+    target: Option<&str>,
+    password: Option<&str>,
+) -> Result<ExitCode, String> {
+    let file = target.map(Path::new).filter(|path| path.is_file());
+    let archives: Vec<(PathBuf, String)> = if let Some(file) = file {
+        vec![archive_file(file)?]
+    } else {
+        games
+            .iter()
+            .filter(|game| target.is_none_or(|target| target == game.appid))
+            .flat_map(|game| &game.systems)
+            .map(|system| (system.directory.clone(), system.archive.clone()))
+            .collect()
+    };
+    if archives.is_empty() {
+        return Err("no archive to check".to_string());
+    }
+    let mut results = Vec::new();
+    for (directory, archive) in &archives {
+        if !cli.json {
+            eprintln!("Checking {archive}...");
+        }
+        let result = steam_press_core::check::verify_archive(
+            settings,
+            &paths.work_dir,
+            directory,
+            archive,
+            password,
+            &steam_press_core::events::CancellationToken::new(),
+        );
+        if !cli.json {
+            match &result {
+                Ok(files) => println!("{archive}: {files} files match Steam's manifests"),
+                Err(error) => println!("{archive}: FAILED: {error}"),
+            }
+        }
+        results.push((archive, result));
+    }
+    let ok = results.iter().all(|(_, result)| result.is_ok());
+    if cli.json {
+        let archives: Vec<_> = results
+            .iter()
+            .map(|(archive, result)| {
+                serde_json::json!({
+                    "archive": archive,
+                    "ok": result.is_ok(),
+                    "verifiedFiles": result.as_ref().ok(),
+                    "error": result.as_ref().err().map(ToString::to_string),
+                })
+            })
+            .collect();
+        print_json(serde_json::json!({"ok": ok, "archives": archives}))?;
+    }
+    Ok(if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
+}
+
+fn library(cli: &Cli, action: &LibraryAction) -> Result<ExitCode, String> {
     let (paths, settings) = support::load_settings(cli)?;
     let mut games = library::load(&paths, &settings);
+    if let LibraryAction::Verify { target, password } = action {
+        return verify_archives(
+            cli,
+            &paths,
+            &settings,
+            &games,
+            target.as_deref(),
+            password.as_deref(),
+        );
+    }
     if matches!(action, LibraryAction::Check) {
         let keys: Vec<_> = games.iter().map(LibraryGame::key).collect();
         let cancel = steam_press_core::events::CancellationToken::new();
-        library::check(&paths, &keys, &cancel, |done, total| {
+        library::check(&paths, &settings, &keys, &cancel, |done, total| {
             if !cli.json && done < total {
                 eprintln!("Checking {} of {total}...", done + 1);
             }
@@ -899,10 +1129,19 @@ fn library(cli: &Cli, action: LibraryAction) -> Result<ExitCode, String> {
         println!("{} ({}, {}{latest})", game.name, game.appid, game.branch);
         for system in &game.systems {
             println!(
-                "  {:<12} build {:<10} {}",
+                "  {:<12} build {:<10} {}{}",
                 system.platform.label(),
-                system.build_id,
-                system.status.label()
+                if system.build_id.is_empty() {
+                    "unknown"
+                } else {
+                    &system.build_id
+                },
+                system.status.label(),
+                if system.from_script {
+                    " (steam-clean-backup.sh)"
+                } else {
+                    ""
+                }
             );
         }
         if let Some(error) = &game.error {
@@ -1421,6 +1660,7 @@ mod tests {
             build_id: "18674832".into(),
             build_time: None,
             depots: vec![depot()],
+            dlc: Vec::new(),
             duration: std::time::Duration::from_millis(duration_ms),
         }
     }
@@ -1452,6 +1692,7 @@ mod tests {
                     "infoFiles": ["/out/Balatro.info.txt"],
                     "buildId": "18674832",
                     "durationMs": 1500,
+                    "dlc": [],
                     "depots": [{
                         "depotId": "2379781",
                         "manifestId": "4851806656204679952",
@@ -1466,6 +1707,7 @@ mod tests {
                     "infoFiles": [],
                     "buildId": "18674832",
                     "durationMs": 10,
+                    "dlc": [],
                     "depots": [{
                         "depotId": "2379781",
                         "manifestId": "4851806656204679952",
