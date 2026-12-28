@@ -135,7 +135,9 @@ steam-press restore 2379780 --os lin64
 steam-press pack --appid 2379780 --os all
 
 # Import an existing installation and produce the usual archive.
-steam-press import ~/.local/share/Steam/steamapps/common/MyGame --appid 2379780 --compressor 7z
+steam-press import --appid 2379780
+# Installed games, and which are archived.
+steam-press library installed
 
 # Compare two builds or write an update archive in the output directory.
 steam-press diff ./build-a ./build-b
@@ -159,7 +161,8 @@ space, credential readability and Steam API reachability. Its JSON output includ
 cargo run -p steam-press-gui
 ```
 
-The window has six sections: **Library** (archived games and their updates), **Pack games**
+The window has seven sections: **Library** (archived games and their updates),
+**Installed games** (back up what Steam installed), **Pack games**
 (game queue), **Workshop** (workshop queue),
 **History** (finished, skipped, failed and cancelled jobs with their logs), **Depots** (depot
 search and synchronization) and **Settings** (engine, compressor, paths, credentials, template,

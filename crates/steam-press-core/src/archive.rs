@@ -269,7 +269,11 @@ pub fn finalize_volumes(
 }
 
 /// Deletes partial archive files after a compression failure.
-pub fn remove_archive_parts(directory: &Path, stem: &str) -> io::Result<usize> {
+pub fn remove_archive_parts(
+    directory: &Path,
+    stem: &str,
+    compressor: Compressor,
+) -> io::Result<usize> {
     let mut removed = 0;
     if !directory.is_dir() {
         return Ok(0);
@@ -278,10 +282,10 @@ pub fn remove_archive_parts(directory: &Path, stem: &str) -> io::Result<usize> {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
         let is_archive = name.starts_with(&format!("{stem}."))
-            && (name.ends_with(".7z")
-                || name.contains(".7z.")
-                || name.ends_with(".rar")
-                || name.contains(".part"));
+            && match compressor {
+                Compressor::SevenZip => name.ends_with(".7z") || name.contains(".7z."),
+                Compressor::Rar => name.ends_with(".rar") || name.contains(".part"),
+            };
         if is_archive && entry.path().is_file() {
             fs::remove_file(entry.path())?;
             removed += 1;
@@ -384,7 +388,11 @@ mod tests {
         fs::write(dir.join("Game.7z.001"), b"x").unwrap();
         fs::write(dir.join("Game.7z.002"), b"x").unwrap();
         fs::write(dir.join("Game.txt"), b"x").unwrap();
-        assert_eq!(remove_archive_parts(&dir, "Game").unwrap(), 2);
+        fs::write(dir.join("Game.rar"), b"other").unwrap();
+        fs::write(dir.join("Game.7z.001.tmp"), b"unfinished").unwrap();
+        let remove = |compressor| remove_archive_parts(&dir, "Game", compressor).unwrap();
+        assert_eq!(remove(Compressor::SevenZip), 3);
+        assert_eq!(remove(Compressor::Rar), 1);
         assert!(dir.join("Game.txt").is_file());
     }
 }

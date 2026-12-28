@@ -1030,6 +1030,7 @@ pub(crate) fn compress_directory(
     cancel: &CancellationToken,
     sink: &EventSink,
 ) -> Result<CompressOutcome, PipelineError> {
+    let new_directory = !output_dir.exists();
     fs::create_dir_all(output_dir)
         .map_err(|error| PipelineError::Io(format!("output directory: {error}")))?;
     if settings.skip_compression {
@@ -1058,17 +1059,28 @@ pub(crate) fn compress_directory(
     let mut command = Command::new(binary);
     command.args(&args).current_dir(source_dir);
 
+    // The archiver leaves its unfinished files when it is killed.
+    let discard = || {
+        let _ = archive::remove_archive_parts(output_dir, stem, compressor);
+        if new_directory {
+            // Only deletes it when empty.
+            let _ = fs::remove_dir(output_dir);
+        }
+    };
     match process::run_streaming(command, cancel, sink) {
         Ok(output) if output.code == 0 => {}
         Ok(output) => {
-            let _ = archive::remove_archive_parts(output_dir, stem);
+            discard();
             return Err(PipelineError::Archive(format!(
                 "{} failed (exit code {})",
                 compressor.label(),
                 output.code
             )));
         }
-        Err(DownloadError::Cancelled) => return Ok(CompressOutcome::Cancelled),
+        Err(DownloadError::Cancelled) => {
+            discard();
+            return Ok(CompressOutcome::Cancelled);
+        }
         Err(error) => return Err(PipelineError::Download(error.to_string())),
     }
 

@@ -171,6 +171,9 @@ pub type WorkshopQueue = JobQueue<WorkshopJob>;
 pub struct HistoryEntry {
     pub game: Option<GameJob>,
     pub workshop: Option<WorkshopJob>,
+    /// Name of an installed game that was backed up.
+    #[serde(default)]
+    pub installed: Option<String>,
     pub status: String,
     pub outcome: String,
     pub output: Option<PathBuf>,
@@ -185,6 +188,8 @@ impl HistoryEntry {
             format!("{} · {}", game.appid, game.platform.label())
         } else if let Some(workshop) = &self.workshop {
             format!("{}/{}", workshop.appid, workshop.workshop_id)
+        } else if let Some(name) = &self.installed {
+            format!("{name} · installed copy")
         } else {
             "Unknown job".to_string()
         }
@@ -204,6 +209,7 @@ impl HistoryEntry {
         Self {
             game,
             workshop,
+            installed: None,
             status: status.into(),
             outcome: outcome.into(),
             output,

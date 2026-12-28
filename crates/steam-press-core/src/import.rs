@@ -5,7 +5,7 @@ use crate::archive;
 use crate::config::{Paths, Settings};
 use crate::depots::DepotNames;
 use crate::downloader::steamcmd::Lookup;
-use crate::events::{EventSink, FinishStatus, PackEvent, Stage};
+use crate::events::{CancellationToken, EventSink, FinishStatus, PackEvent, Stage};
 use crate::naming;
 use crate::pack::{compress_directory, CompressOutcome, PackStatus, PipelineError};
 use crate::platform::Platform;
@@ -34,6 +34,7 @@ pub struct ImportOptions {
     /// Directories searched for depot manifests before Steam's own.
     pub depotcaches: Vec<PathBuf>,
     pub depot_names: DepotNames,
+    pub cancel: CancellationToken,
 }
 
 #[derive(Debug, Clone)]
@@ -65,19 +66,31 @@ impl ImportOutcome {
 }
 
 /// What Steam recorded about an installed game.
-struct Installation {
+pub(crate) struct Installation {
     name: String,
     install_dir: String,
     build_id: String,
-    branch: Option<String>,
+    pub branch: Option<String>,
     /// Depot, manifest and optional DLC app.
-    depots: Vec<(String, String, Option<String>)>,
+    pub depots: Vec<(String, String, Option<String>)>,
     shared_depots: Vec<SharedDepot>,
     steamapps: PathBuf,
+    /// Steam found an update, but the installed files are still complete.
+    pub update_pending: bool,
 }
 
 impl Installation {
-    fn read(source: &Path, appid: &str) -> Result<Self, String> {
+    /// Where Steam keeps the depot manifests of this game.
+    pub fn depotcaches(&self) -> Vec<PathBuf> {
+        let mut caches = vec![self.steamapps.join("depotcache")];
+        if let Some(library) = self.steamapps.parent() {
+            caches.push(library.join("depotcache"));
+        }
+        caches.extend(verify::steam_depotcaches());
+        caches
+    }
+
+    pub fn read(source: &Path, appid: &str) -> Result<Self, String> {
         let source =
             fs::canonicalize(source).map_err(|error| format!("{}: {error}", source.display()))?;
         let common = source.parent().filter(|parent| parent.ends_with("common"));
@@ -103,7 +116,9 @@ impl Installation {
         let state = root
             .get("AppState")
             .ok_or("app manifest without an AppState section")?;
-        if state.get_str("StateFlags") != Some("4") {
+        // 4: installed. 2: an update is required, but did not start.
+        let flags = state.get_str("StateFlags");
+        if !matches!(flags, Some("4" | "6")) {
             return Err(
                 "Steam has not finished installing or updating this game; let it finish first"
                     .to_string(),
@@ -145,6 +160,7 @@ impl Installation {
                 .collect(),
             shared_depots,
             steamapps: steamapps.to_path_buf(),
+            update_pending: flags == Some("6"),
         })
     }
 }
@@ -217,11 +233,7 @@ pub fn import_local_with_info(
     }
 
     let mut caches = options.depotcaches.clone();
-    caches.push(installation.steamapps.join("depotcache"));
-    if let Some(library) = installation.steamapps.parent() {
-        caches.push(library.join("depotcache"));
-    }
-    caches.extend(verify::steam_depotcaches());
+    caches.extend(installation.depotcaches());
     let pairs: Vec<(String, String)> = installation
         .depots
         .iter()
@@ -292,6 +304,19 @@ pub fn import_local_with_info(
         fs::remove_dir_all(&temp).map_err(|error| PipelineError::Io(error.to_string()))?;
     }
     fs::create_dir_all(&install_path).map_err(|error| PipelineError::Io(error.to_string()))?;
+    // The files are copied first, and can take as much room once archived.
+    let margin = options.settings.disk_margin_mb.saturating_mul(1024 * 1024);
+    let needed = inventory.total_size().saturating_add(margin);
+    for directory in [&work_dir, &output_root] {
+        if fs2::available_space(directory).is_ok_and(|free| free < needed) {
+            let _ = fs::remove_dir_all(&work_dir);
+            return Err(PipelineError::Invalid(format!(
+                "not enough disk space in {}: {:.1} GiB needed",
+                directory.display(),
+                needed as f64 / f64::from(1u32 << 30)
+            )));
+        }
+    }
 
     sink.emit(PackEvent::Stage {
         job: stem.clone(),
@@ -299,11 +324,7 @@ pub fn import_local_with_info(
         message: "Copying the official files and checking them against the Steam manifests"
             .to_string(),
     });
-    if let Err(error) = inventory.copy_verified(
-        &options.source,
-        &install_path,
-        &crate::events::CancellationToken::new(),
-    ) {
+    if let Err(error) = inventory.copy_verified(&options.source, &install_path, &options.cancel) {
         let _ = fs::remove_dir_all(&work_dir);
         return Err(verification_error(error));
     }
@@ -368,14 +389,15 @@ pub fn import_local_with_info(
         &output_dir,
         &stem,
         &temp,
-        &crate::events::CancellationToken::new(),
+        &options.cancel,
         &sink,
     )
     .map_err(|error| PipelineError::Invalid(error.to_string()))?
     {
         CompressOutcome::Done(path) => path,
         CompressOutcome::Cancelled => {
-            return Err(PipelineError::Invalid("import cancelled".to_string()))
+            let _ = fs::remove_dir_all(&work_dir);
+            return Err(PipelineError::Invalid("import cancelled".to_string()));
         }
     };
 
@@ -542,6 +564,7 @@ mod tests {
             fresh: true,
             depotcaches: Vec::new(),
             depot_names: DepotNames::default(),
+            cancel: CancellationToken::new(),
         }
     }
 

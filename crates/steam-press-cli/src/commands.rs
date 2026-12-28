@@ -15,6 +15,7 @@ use steam_press_core::diff;
 use steam_press_core::downloader::steamcmd::Lookup;
 use steam_press_core::downloader::{self, Downloader};
 use steam_press_core::import::{self, ImportOptions, ImportOutcome};
+use steam_press_core::installed;
 use steam_press_core::library::{self, LibraryGame};
 use steam_press_core::pack::{PackOptions, PackOutcome, PackStatus, Packer};
 use steam_press_core::queue::{
@@ -841,17 +842,34 @@ fn import(cli: &Cli, args: &ImportArgs) -> Result<ExitCode, String> {
     } else {
         support::event_sink(cli.verbose)
     };
+    let installed = installed::find(&restore::steam_libraries(), &args.appid);
+    let source = match (&args.path, &installed) {
+        (Some(path), _) => path.clone(),
+        (None, Some(game)) => game.folder.clone(),
+        (None, None) => {
+            return Err(format!(
+                "app {} is not installed in a known Steam library; give its folder",
+                args.appid
+            ))
+        }
+    };
+    let branch = args.branch.clone().unwrap_or_else(|| {
+        installed
+            .filter(|_| args.path.is_none())
+            .map_or_else(|| "public".to_string(), |game| game.branch)
+    });
     let options = ImportOptions {
         settings,
         paths,
-        source: args.path.clone(),
+        source,
         appid: args.appid.clone(),
-        branch: args.branch.clone(),
+        branch,
         platform: args.os.map(Platform::from),
         name: args.name.clone(),
         fresh: args.fresh,
         depotcaches: args.depotcache.clone(),
         depot_names: support::depot_names(&support::paths(cli)),
+        cancel: steam_press_core::events::CancellationToken::new(),
     };
     let outcome = import::import_local(&options, sink).map_err(|error| error.to_string())?;
     if cli.json {
@@ -1106,6 +1124,51 @@ fn verify_archives(
     })
 }
 
+fn list_installed(
+    cli: &Cli,
+    paths: &config::Paths,
+    settings: &config::Settings,
+) -> Result<ExitCode, String> {
+    let games = installed::list(paths, settings, &restore::steam_libraries());
+    if cli.json {
+        let games: Vec<_> = games
+            .iter()
+            .map(|game| {
+                serde_json::json!({
+                    "appId": game.appid,
+                    "name": game.name,
+                    "branch": game.branch,
+                    "buildId": game.build_id,
+                    "folder": game.folder.display().to_string(),
+                    "size": game.size,
+                    "archive": game.archive.key(),
+                    "updatePending": game.update_pending,
+                    "blocked": game.blocked,
+                })
+            })
+            .collect();
+        print_json(serde_json::json!({"ok": true, "games": games}))?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if games.is_empty() {
+        println!("No installed game found.");
+    }
+    for game in &games {
+        println!(
+            "{} ({}, {}, build {}): {}",
+            game.name,
+            game.appid,
+            game.branch,
+            game.build_id,
+            game.archive.describe()
+        );
+        if let Some(blocked) = &game.blocked {
+            println!("  Cannot be backed up now: {blocked}");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn local_date(seconds: i64) -> String {
     chrono::DateTime::from_timestamp(seconds, 0)
         .map(|date| {
@@ -1118,6 +1181,9 @@ fn local_date(seconds: i64) -> String {
 
 fn library(cli: &Cli, action: &LibraryAction) -> Result<ExitCode, String> {
     let (paths, settings) = support::load_settings(cli)?;
+    if matches!(action, LibraryAction::Installed) {
+        return list_installed(cli, &paths, &settings);
+    }
     let mut games = library::load(&paths, &settings);
     if let LibraryAction::Verify { target, password } = action {
         return verify_archives(
