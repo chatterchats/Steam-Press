@@ -84,6 +84,11 @@ impl Paths {
         self.data_dir.join("releases")
     }
 
+    /// What Steam answered at the last update checks of the library.
+    pub fn library_checks_file(&self) -> PathBuf {
+        self.data_dir.join("library-checks.json")
+    }
+
     pub fn templates_dir(&self) -> PathBuf {
         self.config_dir.join("templates")
     }
@@ -109,6 +114,8 @@ pub struct Settings {
     pub key: String,
     pub verify_archives: bool,
     pub disk_margin_mb: u64,
+    /// Look for newer builds of the archived games once a day.
+    pub check_library: bool,
 }
 
 impl Default for Settings {
@@ -132,6 +139,7 @@ impl Default for Settings {
             key: String::new(),
             verify_archives: true,
             disk_margin_mb: 1024,
+            check_library: true,
         }
     }
 }
@@ -190,6 +198,9 @@ impl Settings {
         if ini.get("SSP", "verifyarchives").is_some() {
             settings.verify_archives = flag(&ini, "verifyarchives");
         }
+        if ini.get("SSP", "checklibrary").is_some() {
+            settings.check_library = flag(&ini, "checklibrary");
+        }
         if let Ok(margin) = text(&ini, "diskmarginmb").parse::<u64>() {
             settings.disk_margin_mb = margin;
         }
@@ -228,6 +239,11 @@ impl Settings {
             "SSP",
             "verifyarchives",
             if self.verify_archives { "1" } else { "0" },
+        );
+        ini.set(
+            "SSP",
+            "checklibrary",
+            if self.check_library { "1" } else { "0" },
         );
         ini.set("SSP", "diskmarginmb", &self.disk_margin_mb.to_string());
         ini.set("SSP", "key", &self.key);

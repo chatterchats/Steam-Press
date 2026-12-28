@@ -1,7 +1,7 @@
 use crate::support;
 use crate::{
-    Cli, Command, DepotsAction, DiffArgs, ImportArgs, InfoArgs, LoginArgs, PackArgs, QueueAction,
-    SearchArgs, TemplateAction, WorkshopAction,
+    Cli, Command, DepotsAction, DiffArgs, ImportArgs, InfoArgs, LibraryAction, LoginArgs, PackArgs,
+    QueueAction, SearchArgs, TemplateAction, WorkshopAction,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -14,6 +14,7 @@ use steam_press_core::depots::DepotNames;
 use steam_press_core::diff;
 use steam_press_core::downloader::{self, Downloader};
 use steam_press_core::import::{self, ImportOptions, ImportOutcome};
+use steam_press_core::library::{self, LibraryGame};
 use steam_press_core::pack::{PackOptions, PackOutcome, PackStatus, Packer};
 use steam_press_core::queue::{
     load_game_queue, load_workshop_queue, save_game_queue, save_workshop_queue, GameJob,
@@ -221,6 +222,7 @@ pub fn dispatch(cli: Cli) -> Result<ExitCode, String> {
         Command::Queue { action } => queue(&cli, action),
         Command::Pack(args) => pack(&cli, args),
         Command::Import(args) => import(&cli, args),
+        Command::Library { action } => library(&cli, *action),
         Command::Diff(args) => diff(&cli, args),
         Command::Workshop { action } => workshop(&cli, action),
         Command::Depots { action } => depots(&cli, action),
@@ -831,6 +833,80 @@ fn import(cli: &Cli, args: &ImportArgs) -> Result<ExitCode, String> {
         }
         if let Some(manifest) = &outcome.manifest {
             println!("Manifest: {}", manifest.display());
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn library_json(games: &[LibraryGame]) -> serde_json::Value {
+    let games: Vec<_> = games
+        .iter()
+        .map(|game| {
+            let systems: Vec<_> = game
+                .systems
+                .iter()
+                .map(|system| {
+                    serde_json::json!({
+                        "os": system.platform.key(),
+                        "buildId": system.build_id,
+                        "archive": system.archive,
+                        "directory": system.directory.display().to_string(),
+                        "size": system.size,
+                        "status": system.status.key(),
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "appId": game.appid,
+                "name": game.name,
+                "branch": game.branch,
+                "latestBuild": game.latest_build,
+                "checkedAt": game.checked_at,
+                "error": game.error,
+                "olderArchives": game.older_archives,
+                "systems": systems,
+            })
+        })
+        .collect();
+    serde_json::json!({"ok": true, "games": games})
+}
+
+fn library(cli: &Cli, action: LibraryAction) -> Result<ExitCode, String> {
+    let (paths, settings) = support::load_settings(cli)?;
+    let mut games = library::load(&paths, &settings);
+    if matches!(action, LibraryAction::Check) {
+        let keys: Vec<_> = games.iter().map(LibraryGame::key).collect();
+        let cancel = steam_press_core::events::CancellationToken::new();
+        library::check(&paths, &keys, &cancel, |done, total| {
+            if !cli.json && done < total {
+                eprintln!("Checking {} of {total}...", done + 1);
+            }
+        })?;
+        games = library::load(&paths, &settings);
+    }
+    if cli.json {
+        print_json(library_json(&games))?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if games.is_empty() {
+        println!("No archived games yet.");
+    }
+    for game in &games {
+        let latest = match &game.latest_build {
+            Some(build) => format!(", latest build {build}"),
+            None => String::new(),
+        };
+        println!("{} ({}, {}{latest})", game.name, game.appid, game.branch);
+        for system in &game.systems {
+            println!(
+                "  {:<12} build {:<10} {}",
+                system.platform.label(),
+                system.build_id,
+                system.status.label()
+            );
+        }
+        if let Some(error) = &game.error {
+            println!("  Last check failed: {error}");
         }
     }
     Ok(ExitCode::SUCCESS)

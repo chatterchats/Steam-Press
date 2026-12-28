@@ -19,6 +19,7 @@ use steam_press_core::depots::DepotNames;
 use steam_press_core::downloader::qr_login::{self, QrCode};
 use steam_press_core::downloader::{normalize_steam_guard_code, Credentials, DownloaderKind};
 use steam_press_core::events::{CancellationToken, EventSink, FinishStatus, PackEvent, Stage};
+use steam_press_core::library::{self, ArchiveStatus, GameKey, LibraryGame};
 use steam_press_core::pack::{PackOptions, Packer};
 use steam_press_core::platform::Platform;
 use steam_press_core::queue::{GameJob, WorkshopJob};
@@ -62,6 +63,7 @@ mod icons {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Library,
+    Pack,
     Workshop,
     History,
     Depots,
@@ -111,6 +113,18 @@ impl LoginForm {
                 .as_ref()
                 .is_some_and(|account| account.eq_ignore_ascii_case(self.username.trim()))
     }
+}
+
+enum LibraryMessage {
+    Progress(usize, usize),
+    Finished(Result<(), String>),
+}
+
+struct LibraryCheck {
+    receiver: Receiver<LibraryMessage>,
+    progress: (usize, usize),
+    /// Asked by the user, who expects to hear about the result.
+    manual: bool,
 }
 
 struct PlatformLookup {
@@ -287,6 +301,11 @@ pub struct SteamPressApp {
     searching_games: bool,
     /// Game whose supported systems are being looked up.
     platform_lookup: Option<PlatformLookup>,
+    library: Vec<LibraryGame>,
+    library_filter: String,
+    library_check: Option<LibraryCheck>,
+    /// Off in tests, which must not use the network.
+    library_auto: bool,
     update: UpdateState,
     update_receiver: Option<Receiver<UpdateMessage>>,
     update_started: bool,
@@ -346,7 +365,12 @@ impl SteamPressApp {
                 .filter(|saved| saved.qr_session)
                 .map(|saved| saved.username),
         };
-        Self::assemble(paths, settings, depot_names, login)
+        let mut app = Self::assemble(paths, settings, depot_names, login);
+        app.reload_library();
+        if !app.library.is_empty() {
+            app.tab = Tab::Library;
+        }
+        app
     }
 
     fn assemble(
@@ -393,7 +417,7 @@ impl SteamPressApp {
             } else {
                 DownloaderKind::SteamCmd
             },
-            tab: Tab::Library,
+            tab: Tab::Pack,
             game_queue,
             workshop_queue,
             history,
@@ -409,6 +433,10 @@ impl SteamPressApp {
             game_search_receiver: None,
             searching_games: false,
             platform_lookup: None,
+            library: Vec::new(),
+            library_filter: String::new(),
+            library_check: None,
+            library_auto: true,
             update: UpdateState::default(),
             update_receiver: None,
             update_started: false,
@@ -450,6 +478,7 @@ impl SteamPressApp {
         let mut app = Self::assemble(paths, settings, DepotNames::default(), LoginForm::default());
         // Tests must not reach the GitHub API.
         app.update_started = true;
+        app.library_auto = false;
         app
     }
 
@@ -472,6 +501,95 @@ impl SteamPressApp {
         self.game_search_error = None;
         self.game_search_results.clear();
         context.request_repaint();
+    }
+
+    fn reload_library(&mut self) {
+        self.library = library::load(&self.paths, &self.settings);
+    }
+
+    fn start_library_check(&mut self, games: Vec<GameKey>, manual: bool) {
+        if self.library_check.is_some() || games.is_empty() {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        let paths = self.paths.clone();
+        let progress = (0, games.len());
+        std::thread::spawn(move || {
+            let updates = sender.clone();
+            let result = library::check(
+                &paths,
+                &games,
+                &CancellationToken::new(),
+                move |done, total| {
+                    let _ = updates.send(LibraryMessage::Progress(done, total));
+                },
+            );
+            let _ = sender.send(LibraryMessage::Finished(result));
+        });
+        self.library_check = Some(LibraryCheck {
+            receiver,
+            progress,
+            manual,
+        });
+    }
+
+    /// Starts the daily check when it is time, and follows a running one.
+    fn poll_library(&mut self) {
+        let Some(check) = &mut self.library_check else {
+            if self.library_auto && self.settings.check_library {
+                let due = self.library.iter().filter(|game| game.is_due());
+                let due: Vec<GameKey> = due.map(LibraryGame::key).collect();
+                self.start_library_check(due, false);
+            }
+            return;
+        };
+        let mut finished = None;
+        while let Ok(message) = check.receiver.try_recv() {
+            match message {
+                LibraryMessage::Progress(done, total) => check.progress = (done, total),
+                LibraryMessage::Finished(result) => finished = Some(result),
+            }
+        }
+        let Some(result) = finished else {
+            return;
+        };
+        let manual = check.manual;
+        self.library_check = None;
+        self.reload_library();
+        let updates = self
+            .library
+            .iter()
+            .filter(|game| game.is_outdated())
+            .count();
+        match result {
+            Err(error) if manual => self.error = Some(format!("Update check: {error}")),
+            Err(error) => self.push_log(LogLevel::Warning, format!("Update check: {error}")),
+            Ok(()) if manual || updates > 0 => {
+                self.status_message = Some(match updates {
+                    0 => "Every archive is up to date.".to_string(),
+                    1 => "1 archived game has an update.".to_string(),
+                    count => format!("{count} archived games have an update."),
+                });
+            }
+            Ok(()) => {}
+        }
+    }
+
+    fn queue_updates(&mut self, jobs: Vec<GameJob>) {
+        let mut added = 0;
+        for job in jobs {
+            if self.game_queue.push(job) {
+                added += 1;
+            }
+        }
+        self.persist_queues();
+        self.tab = Tab::Pack;
+        self.error = None;
+        self.status_message = Some(match added {
+            0 => "Those updates are already queued.".to_string(),
+            1 => "1 update added to the queue.".to_string(),
+            count => format!("{count} updates added to the queue."),
+        });
     }
 
     fn add_game(&mut self) {
@@ -977,6 +1095,9 @@ impl SteamPressApp {
                     (_, None) => format!("{} - {}", status.label(), outcome),
                 };
                 self.push_log(level, text);
+                if matches!(status, FinishStatus::Completed | FinishStatus::Skipped) {
+                    self.reload_library();
+                }
                 if guard_failure && (game.is_some() || workshop.is_some()) {
                     self.guard_retry = Some(GuardRetry {
                         game: game.clone(),
@@ -1339,11 +1460,27 @@ impl SteamPressApp {
                 );
                 ui.add_space(6.0);
 
+                let updates = self
+                    .library
+                    .iter()
+                    .filter(|game| game.is_outdated())
+                    .count();
+                let library_hint = match updates {
+                    0 => "Archived games".to_string(),
+                    1 => "1 update available".to_string(),
+                    count => format!("{count} updates available"),
+                };
                 let items = [
                     (
                         Tab::Library,
                         icons::LIBRARY,
                         "Library",
+                        library_hint.as_str(),
+                    ),
+                    (
+                        Tab::Pack,
+                        icons::PACKAGE,
+                        "Pack games",
                         "Games and branches",
                     ),
                     (
@@ -1364,6 +1501,10 @@ impl SteamPressApp {
                 for (tab, icon, label, hint) in items {
                     if nav_item(ui, palette, icon, label, hint, self.tab == tab).clicked() {
                         self.tab = tab;
+                        if tab == Tab::Library {
+                            // Archives may have been moved or deleted meanwhile.
+                            self.reload_library();
+                        }
                     }
                     ui.add_space(3.0);
                 }
@@ -1635,11 +1776,178 @@ impl SteamPressApp {
     }
 
     fn library_page(&mut self, ui: &mut egui::Ui, palette: &Palette) -> Option<UiAction> {
-        let mut action = None;
+        let mut check = None;
+        let mut updates = Vec::new();
+        let checking = self.library_check.as_ref().map(|check| check.progress);
+        let outdated: Vec<GameJob> = self
+            .library
+            .iter()
+            .flat_map(LibraryGame::update_jobs)
+            .collect();
 
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label(page_title(palette, "Library"));
+                ui.label(
+                    egui::RichText::new("Games you archived, compared with Steam.")
+                        .size(12.5)
+                        .color(palette.muted),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !outdated.is_empty()
+                    && primary_button(ui, palette, icons::DOWNLOAD, "Queue all updates", true)
+                        .clicked()
+                {
+                    updates.clone_from(&outdated);
+                }
+                if let Some((done, total)) = checking {
+                    ui.label(
+                        egui::RichText::new(format!("Checking {done} of {total}"))
+                            .size(11.0)
+                            .color(palette.muted),
+                    );
+                    ui.spinner();
+                } else if !self.library.is_empty()
+                    && secondary_button(ui, palette, icons::REFRESH, "Check now").clicked()
+                {
+                    check = Some(self.library.iter().map(LibraryGame::key).collect());
+                }
+            });
+        });
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.label(icon_text(icons::SEARCH, 12.0, palette.muted));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.library_filter)
+                    .hint_text("Filter by name or App ID")
+                    .desired_width(240.0),
+            );
+            ui.add_space(10.0);
+            if ui
+                .checkbox(&mut self.settings.check_library, "Check once a day")
+                .on_hover_text("While Steam Press is open")
+                .changed()
+            {
+                if let Err(error) = self.settings.save(&self.paths) {
+                    self.error = Some(format!("Settings: {error}"));
+                }
+            }
+        });
+        ui.add_space(12.0);
+
+        let filter = self.library_filter.trim().to_lowercase();
+        let mut shown = 0;
+        for game in &self.library {
+            if !game.name.to_lowercase().contains(&filter) && !game.appid.contains(&filter) {
+                continue;
+            }
+            shown += 1;
+            card(ui, palette, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(&game.name)
+                            .size(14.0)
+                            .strong()
+                            .color(palette.text),
+                    );
+                    badge(ui, palette, &game.appid);
+                    if !game.branch.eq_ignore_ascii_case("public") {
+                        badge(ui, palette, &game.branch);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if game.is_outdated()
+                            && primary_button(ui, palette, icons::DOWNLOAD, "Queue update", true)
+                                .clicked()
+                        {
+                            updates = game.update_jobs();
+                        }
+                        if let Some(system) = game.systems.first() {
+                            if secondary_button(ui, palette, icons::FOLDER, "Open").clicked() {
+                                let _ = tooling::open_folder(&system.directory);
+                            }
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                let mut details = vec![match game.checked_at {
+                    Some(checked_at) => format!("Checked {}", local_time(checked_at)),
+                    None => "Not checked yet".to_string(),
+                }];
+                if let Some(build) = &game.latest_build {
+                    details.push(format!("latest build {build}"));
+                }
+                if game.older_archives > 0 {
+                    details.push(format!("{} older archives on disk", game.older_archives));
+                }
+                ui.label(
+                    egui::RichText::new(details.join(" - "))
+                        .size(10.5)
+                        .color(palette.muted),
+                );
+                if let Some(error) = &game.error {
+                    ui.label(
+                        egui::RichText::new(format!("Last check failed: {error}"))
+                            .size(10.5)
+                            .color(palette.danger),
+                    );
+                }
+                ui.add_space(8.0);
+                egui::Grid::new(("library", &game.appid, &game.branch))
+                    .num_columns(4)
+                    .spacing([26.0, 6.0])
+                    .show(ui, |ui| {
+                        for system in &game.systems {
+                            let color = match system.status {
+                                ArchiveStatus::NotChecked => palette.muted,
+                                ArchiveStatus::Current | ArchiveStatus::SameFiles => {
+                                    palette.success
+                                }
+                                ArchiveStatus::Outdated => palette.warning,
+                            };
+                            let cell = |text: String, color| {
+                                egui::RichText::new(text).size(11.5).color(color)
+                            };
+                            ui.label(cell(system.platform.label().to_string(), palette.text));
+                            ui.label(cell(format!("Build {}", system.build_id), palette.muted));
+                            ui.label(cell(file_size(system.size), palette.muted));
+                            ui.label(cell(system.status.label().to_string(), color));
+                            ui.end_row();
+                        }
+                    });
+            });
+            ui.add_space(8.0);
+        }
+        if shown == 0 {
+            card(ui, palette, |ui| {
+                if self.library.is_empty() {
+                    empty_state(
+                        ui,
+                        palette,
+                        "No archived games yet",
+                        "Games appear here once they are packed.",
+                    );
+                } else {
+                    empty_state(ui, palette, "No match", "No archived game has this name.");
+                }
+            });
+        }
+
+        if let Some(games) = check {
+            self.start_library_check(games, true);
+        }
+        if !updates.is_empty() {
+            self.queue_updates(updates);
+        }
+        None
+    }
+
+    fn pack_page(&mut self, ui: &mut egui::Ui, palette: &Palette) -> Option<UiAction> {
+        let mut action = None;
+
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(page_title(palette, "Pack games"));
                 ui.label(
                     egui::RichText::new("Download, sanitize and pack Steam games.")
                         .size(12.5)
@@ -2154,7 +2462,7 @@ impl SteamPressApp {
         }
         if let Some(job) = retry_game {
             if self.game_queue.push(job) {
-                self.tab = Tab::Library;
+                self.tab = Tab::Pack;
                 self.persist_queues();
                 self.status_message = Some("Job queued again.".to_string());
             }
@@ -2651,6 +2959,7 @@ impl SteamPressApp {
         self.poll();
         self.poll_game_search();
         self.poll_platform_lookup();
+        self.poll_library();
         self.poll_qr_login();
         self.poll_update(context);
         if !self.update_started {
@@ -2674,6 +2983,7 @@ impl SteamPressApp {
                         self.feedback(ui, &palette);
                         action = match self.tab {
                             Tab::Library => self.library_page(ui, &palette),
+                            Tab::Pack => self.pack_page(ui, &palette),
                             Tab::Workshop => self.workshop_page(ui, &palette),
                             Tab::History => self.history_page(ui, &palette),
                             Tab::Depots => self.depots_page(ui, &palette),
@@ -2719,10 +3029,14 @@ impl SteamPressApp {
             || self.searching_games
             || self.qr_login.is_some()
             || self.platform_lookup.is_some()
+            || self.library_check.is_some()
             || self.update.checking
             || self.update.installing
         {
             context.request_repaint_after(Duration::from_millis(120));
+        } else {
+            // Wakes an idle window up for the daily library check.
+            context.request_repaint_after(Duration::from_secs(600));
         }
     }
 }
@@ -3123,6 +3437,25 @@ fn workshop_row(
     action
 }
 
+fn local_time(timestamp: i64) -> String {
+    chrono::DateTime::from_timestamp(timestamp, 0)
+        .map(|time| {
+            time.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+/// Empty for an archive kept as a plain folder, whose size is not measured.
+fn file_size(bytes: u64) -> String {
+    match bytes as f64 {
+        0.0 => String::new(),
+        size if size < 1e9 => format!("{:.0} MB", (size / 1e6).max(1.0)),
+        size => format!("{:.2} GB", size / 1e9),
+    }
+}
+
 fn path_text(path: Option<&PathBuf>) -> String {
     path.map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_default()
@@ -3352,6 +3685,50 @@ mod tests {
     }
 
     #[test]
+    fn updates_found_by_a_check_can_be_queued() {
+        let mut app = test_app("library-updates");
+        let release = steam_press_core::template::Release {
+            output_dir: &app.output_dir(),
+            records_dir: &app.paths.releases_dir(),
+            stem: "Game.Build.1.public",
+            archive: "Game.Build.1.Win64.public",
+            known_depots: &[],
+        };
+        std::fs::create_dir_all(release.output_dir.join(release.archive)).unwrap();
+        let data = steam_press_core::template::TemplateData {
+            game_name: "Game".to_string(),
+            app_id: "10".to_string(),
+            branch: "public".to_string(),
+            os: "Win64".to_string(),
+            build_id: "1".to_string(),
+            ..Default::default()
+        };
+        steam_press_core::template::write_info_files(&release, Some(&data), false, None).unwrap();
+        app.reload_library();
+        assert_eq!(app.library.len(), 1);
+
+        // Without the daily check, nothing starts on its own.
+        app.poll_library();
+        assert!(app.library_check.is_none());
+
+        app.library[0].systems[0].status = ArchiveStatus::Outdated;
+        app.tab = Tab::Library;
+        let context = egui::Context::default();
+        let _ = context.run(egui::RawInput::default(), |context| app.draw(context));
+        app.queue_updates(app.library[0].update_jobs());
+        assert_eq!(app.game_queue.jobs(), [GameJob::new(Platform::Win64, "10")]);
+        assert_eq!(app.tab, Tab::Pack);
+    }
+
+    #[test]
+    fn library_sizes_are_readable() {
+        assert_eq!(file_size(0), "");
+        assert_eq!(file_size(1000), "1 MB");
+        assert_eq!(file_size(96_084_305), "96 MB");
+        assert_eq!(file_size(2_500_000_000), "2.50 GB");
+    }
+
+    #[test]
     fn a_disabled_updater_never_starts() {
         let mut app = test_app("updates-off");
         app.start_update_check(&egui::Context::default());
@@ -3480,6 +3857,7 @@ mod tests {
         let context = egui::Context::default();
         for tab in [
             Tab::Library,
+            Tab::Pack,
             Tab::Workshop,
             Tab::History,
             Tab::Depots,

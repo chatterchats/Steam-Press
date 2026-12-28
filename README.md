@@ -119,6 +119,9 @@ steam-press pack --appid 2379780 --os lin64 --dry-run
 steam-press pack --appid 2379780 --os lin64 --downloader steamcmd
 steam-press pack --appid 2379780 --os lin64 --fresh
 
+# Which archives are outdated?
+steam-press library check
+
 # One archive per system the game supports (Windows, Linux, macOS).
 steam-press pack --appid 2379780 --os all
 
@@ -147,7 +150,8 @@ space, credential readability and Steam API reachability. Its JSON output includ
 cargo run -p steam-press-gui
 ```
 
-The window has five sections: **Library** (game queue), **Workshop** (workshop queue),
+The window has six sections: **Library** (archived games and their updates), **Pack games**
+(game queue), **Workshop** (workshop queue),
 **History** (finished, skipped, failed and cancelled jobs with their logs), **Depots** (depot
 search and synchronization) and **Settings** (engine, compressor, paths, credentials, template,
 theme). Games can be found by name in the Steam store, and every action uses a Lucide icon.

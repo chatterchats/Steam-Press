@@ -1,6 +1,6 @@
 //! cs.rin.ru release notes: built-in SuperSteamPacker renders and editable tokens.
 
-use crate::archive;
+use crate::library::{read_records, Record};
 use crate::platform::Platform;
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use serde::{Deserialize, Serialize};
@@ -298,14 +298,6 @@ pub fn info_file_name(stem: &str, crew: bool) -> String {
     }
 }
 
-/// A packed build, remembered so that the notes can cover every system.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Record {
-    /// Archive name without extension.
-    archive: String,
-    data: TemplateData,
-}
-
 /// Where the notes of a build go, and the archive they describe.
 pub struct Release<'a> {
     pub output_dir: &'a Path,
@@ -314,6 +306,8 @@ pub struct Release<'a> {
     /// Name shared by every system of the build.
     pub stem: &'a str,
     pub archive: &'a str,
+    /// Every depot of the app when it was packed.
+    pub known_depots: &'a [String],
 }
 
 /// Adds a build to the release notes, or only renders them again without one,
@@ -330,17 +324,19 @@ pub fn write_info_files(
     fs::create_dir_all(release.records_dir).map_err(error)?;
 
     let records_path = release.records_dir.join(format!("{}.json", release.stem));
-    let mut records: Vec<Record> = fs::read_to_string(&records_path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default();
+    let mut records = read_records(&records_path);
+    let output_dir = release.output_dir;
     records.retain(|record| {
-        data.is_none_or(|data| {
-            record.archive != release.archive && record.data.app_id == data.app_id
-        }) && archive::output_exists(release.output_dir, &record.archive)
+        let replaced = data.is_some()
+            && record.archive == release.archive
+            && record.is_in(output_dir, output_dir);
+        !replaced && record.exists(output_dir)
     });
     records.extend(data.map(|data| Record {
         archive: release.archive.to_string(),
+        directory: Some(output_dir.to_path_buf()),
+        packed_at: Utc::now().timestamp(),
+        known_depots: release.known_depots.to_vec(),
         data: data.clone(),
     }));
     if records.is_empty() {
@@ -354,7 +350,14 @@ pub fn write_info_files(
     let text = serde_json::to_string_pretty(&records).map_err(|error| error.to_string())?;
     fs::write(&records_path, text).map_err(error)?;
 
-    let builds: Vec<TemplateData> = records.into_iter().map(|record| record.data).collect();
+    let builds: Vec<TemplateData> = records
+        .into_iter()
+        .filter(|record| record.is_in(output_dir, output_dir))
+        .map(|record| record.data)
+        .collect();
+    if builds.is_empty() {
+        return Ok(Vec::new());
+    }
     let notes = match custom_template {
         // A custom template describes one system.
         Some(template) => builds
@@ -454,6 +457,7 @@ mod tests {
                 records_dir: &records,
                 stem: "Balatro.Build.1.public",
                 archive: &archive,
+                known_depots: &[],
             };
             let paths = write_info_files(&release, Some(&data), true, template).unwrap();
             assert_eq!(paths.len(), 2);
@@ -501,6 +505,7 @@ mod tests {
             records_dir: &records,
             stem,
             archive: "Balatro.Build.1.Win64.public",
+            known_depots: &[],
         };
         let paths =
             write_info_files(&release("Balatro.Build.1.public"), None, false, None).unwrap();

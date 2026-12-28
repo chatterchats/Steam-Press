@@ -317,6 +317,7 @@ impl Packer {
                 records_dir: &self.options.paths.releases_dir(),
                 stem: &naming::release_stem(&preflight.name, &preflight.build_id, &job.branch),
                 archive: &stem,
+                known_depots: &[],
             };
             let notes = if self.options.dry_run {
                 Ok(Vec::new())
@@ -726,6 +727,11 @@ impl Packer {
             records_dir: &self.options.paths.releases_dir(),
             stem: &naming::release_stem(&preflight.name, &preflight.build_id, &job.branch),
             archive: &stem,
+            known_depots: &preflight
+                .depots
+                .iter()
+                .map(|depot| depot.depot_id.clone())
+                .collect::<Vec<_>>(),
         };
         let info_files = match template::write_info_files(
             &release,
@@ -916,10 +922,6 @@ fn install_dir_name(preflight: &Preflight) -> String {
         .unwrap_or_else(|| naming::install_dir(&preflight.name))
 }
 
-/// Steamworks redistributables belong to app 228980, whichever game brings them.
-const REDIST_APPID: &str = "228980";
-const REDIST_DEPOTS: std::ops::RangeInclusive<u64> = 228_980..=229_099;
-
 /// Checks the prepared library: every file listed by the Steam manifests must
 /// be there and intact, and nothing else may be. Returns the game's files.
 fn verify_download(
@@ -1058,10 +1060,7 @@ fn verified_depots(preflight: &Preflight, inventory: &Inventory) -> Vec<DepotEnt
                 .depots
                 .iter()
                 .find(|known| known.depot_id == depot.depot_id);
-            let redistributable = depot
-                .depot_id
-                .parse()
-                .is_ok_and(|id: u64| REDIST_DEPOTS.contains(&id));
+            let redistributable = steam::is_redistributable(&depot.depot_id);
             DepotEntry {
                 depot_id: depot.depot_id.clone(),
                 name: known.map(|known| known.name.clone()).unwrap_or_default(),
@@ -1070,7 +1069,7 @@ fn verified_depots(preflight: &Preflight, inventory: &Inventory) -> Vec<DepotEnt
                 size_bytes: Some(depot.size),
                 shared_owner: known
                     .and_then(|known| known.shared_owner.clone())
-                    .or_else(|| redistributable.then(|| REDIST_APPID.to_string())),
+                    .or_else(|| redistributable.then(|| steam::REDIST_APPID.to_string())),
             }
         })
         .collect()

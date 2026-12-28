@@ -129,6 +129,17 @@ pub fn output_exists(directory: &Path, stem: &str) -> bool {
             .any(|compressor| archive_exists(directory, stem, compressor))
 }
 
+/// Bytes used by the archive files of a build, whatever the compressor.
+pub fn output_size(directory: &Path, stem: &str) -> u64 {
+    [Compressor::SevenZip, Compressor::Rar]
+        .into_iter()
+        .filter_map(|compressor| archive_parts(directory, stem, compressor).ok())
+        .flatten()
+        .filter_map(|part| fs::metadata(part).ok())
+        .map(|metadata| metadata.len())
+        .sum()
+}
+
 /// Lists the archive files for a stem, including split volumes.
 pub fn archive_parts(
     directory: &Path,

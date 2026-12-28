@@ -420,11 +420,19 @@ pub fn import_local_with_info(
         .template
         .as_ref()
         .and_then(|path| fs::read_to_string(path).ok());
+    // Only the current metadata tells which depots this build had.
+    let known_depots: Vec<String> = info
+        .iter()
+        .filter(|info| info.build_id == build_id)
+        .flat_map(|info| &info.depots)
+        .map(|depot| depot.depot_id.clone())
+        .collect();
     let release = template::Release {
         output_dir: &output_dir,
         records_dir: &options.paths.releases_dir(),
         stem: &naming::release_stem(&name, &build_id, &options.branch),
         archive: &stem,
+        known_depots: &known_depots,
     };
     template::write_info_files(
         &release,

@@ -12,6 +12,10 @@ All notable changes are documented here. The format follows
   before it is archived. Missing, modified or unexpected files, depots of
   another build and executables of another platform stop the job. The manifests
   used are stored in the archive under `depotcache/`.
+- Library of archived games, in the GUI and with `steam-press library list`. It
+  compares them with Steam once a day while the GUI is open, or on demand
+  (`steam-press library check`), and queues updates. A system only needs an
+  update when its own files changed.
 - `--os all` for `pack` and `queue add`, and "All supported" in the GUI, make one
   archive per system the game supports. 64-bit builds are preferred.
 - Sign-in with a QR code: `steam-press login --qr`, or Settings > Steam account.

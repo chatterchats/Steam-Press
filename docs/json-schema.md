@@ -42,6 +42,7 @@ produisent pas d'objet JSON, même avec `--json`.
 | `depots list` | `count`, `depots[]` |
 | `pack` | `jobs[]` (`job`, `status`, `error`, `output`, `infoFiles`, `buildId`, `durationMs`, `depots[]`) |
 | `template render` | `rendered` |
+| `library list/check` | `games[]` (`appId`, `name`, `branch`, `latestBuild`, `checkedAt`, `error`, `olderArchives`, `systems[]`) |
 | `import` | `job`, `status`, `output`, `manifest`, `copiedBytes`, `verifiedFiles`, `skippedFiles`, `durationMs` |
 | `diff` | `stem`, `report` (`added`, `modified`, `removed`, `unchanged`), `reportPath`, `output` |
 

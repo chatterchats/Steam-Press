@@ -66,6 +66,11 @@ pub enum Command {
         #[command(subcommand)]
         action: DepotsAction,
     },
+    /// List archived games and check Steam for newer builds.
+    Library {
+        #[command(subcommand)]
+        action: LibraryAction,
+    },
     /// Render release notes.
     Template {
         #[command(subcommand)]
@@ -314,6 +319,14 @@ pub enum WorkshopAction {
         #[arg(long)]
         steam_guard_code: Option<String>,
     },
+}
+
+#[derive(Debug, Clone, Copy, Subcommand)]
+pub enum LibraryAction {
+    /// Show the archived games and the result of the last check.
+    List,
+    /// Ask Steam whether the archived games changed.
+    Check,
 }
 
 #[derive(Debug, Subcommand)]
