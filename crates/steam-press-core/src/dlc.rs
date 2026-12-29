@@ -286,6 +286,9 @@ fn acquire_one(
                     dlc_appid: Some(candidate.appid.clone()),
                     size_bytes: size,
                     shared_owner: None,
+                    os_list: None,
+                    os_arch: None,
+                    language: None,
                 });
                 statuses.push(Status::Included);
             }

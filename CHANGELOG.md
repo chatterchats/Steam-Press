@@ -8,6 +8,11 @@ All notable changes are documented here. The format follows
 
 ### Added
 
+- Depots missing from `depots.ini` now resolve DLC titles via Steam's app info
+  (`dlcappid`) and fall back to readable names built from the app title and
+  depot OS, architecture, and language metadata instead of literal `DepotName`.
+- `info` resolves depot names using `depots.ini` and the same DLC/fallback
+  logic.
 - "Installed games" page, and `steam-press library installed`: the games in the
   Steam libraries, and which are archived. One click backs up a game, or every
   build without an archive, from the installed files.

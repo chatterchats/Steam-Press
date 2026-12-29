@@ -3,7 +3,7 @@
 use crate::acf::{self, AcfDepot, AcfJob, SharedDepot};
 use crate::archive;
 use crate::config::{Paths, Settings};
-use crate::depots::DepotNames;
+use crate::depots::{self, DepotNames};
 use crate::downloader::steamcmd::Lookup;
 use crate::events::{CancellationToken, EventSink, FinishStatus, PackEvent, Stage};
 use crate::naming;
@@ -465,6 +465,23 @@ pub fn import_local_with_info(
         stage: Stage::Template,
         message: "Rendering release information".to_string(),
     });
+    let relevant_depots: Vec<_> = info
+        .as_ref()
+        .map(|info| {
+            info.depots
+                .iter()
+                .filter(|known| {
+                    inventory
+                        .depots
+                        .iter()
+                        .any(|depot| depot.depot_id == known.depot_id)
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let dlc_names = crate::steam::resolve_dlc_names(&relevant_depots, &options.depot_names);
+
     let data = TemplateData {
         game_name: name.clone(),
         os: platform.os_tag().to_string(),
@@ -490,21 +507,23 @@ pub fn import_local_with_info(
         depots: inventory
             .depots
             .iter()
-            .map(|depot| TemplateDepot {
-                depot_id: depot.depot_id.clone(),
-                depot_name: options
-                    .depot_names
-                    .get(&depot.depot_id)
-                    .map(str::to_string)
-                    .or_else(|| {
-                        let known = info.as_ref()?.depots.iter();
-                        known
-                            .clone()
-                            .find(|known| known.depot_id == depot.depot_id)
-                            .map(|known| known.name.clone())
-                    })
-                    .unwrap_or_default(),
-                manifest_id: depot.manifest_id.clone(),
+            .map(|depot| {
+                let entry = info.as_ref().and_then(|info| {
+                    info.depots
+                        .iter()
+                        .find(|known| known.depot_id == depot.depot_id)
+                });
+                TemplateDepot {
+                    depot_id: depot.depot_id.clone(),
+                    depot_name: depots::resolve_depot_name(
+                        &depot.depot_id,
+                        &options.depot_names,
+                        entry,
+                        &name,
+                        &dlc_names,
+                    ),
+                    manifest_id: depot.manifest_id.clone(),
+                }
             })
             .collect(),
         delta_from_build: delta_from_build.clone(),
@@ -598,6 +617,9 @@ mod tests {
                 dlc_appid: None,
                 size_bytes: Some(4),
                 shared_owner: None,
+                os_list: None,
+                os_arch: None,
+                language: None,
             }],
         }
     }

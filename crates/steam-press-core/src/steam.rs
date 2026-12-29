@@ -23,6 +23,12 @@ pub struct DepotEntry {
     pub dlc_appid: Option<String>,
     pub size_bytes: Option<u64>,
     pub shared_owner: Option<String>,
+    #[serde(default)]
+    pub os_list: Option<String>,
+    #[serde(default)]
+    pub os_arch: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,6 +172,15 @@ fn number_or_string(value: &Value) -> Option<String> {
         Value::Number(number) => Some(number.to_string()),
         _ => None,
     }
+}
+
+fn depot_config_field(depot: &serde_json::Map<String, Value>, key: &str) -> Option<String> {
+    depot
+        .get("config")
+        .and_then(|config| config.get(key))
+        .and_then(number_or_string)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 fn app_object(appid: &str, json: &str) -> Result<Value, String> {
@@ -463,6 +478,9 @@ pub fn parse_app_info(appid: &str, branch: &str, json: &str) -> Result<AppInfo, 
                     .get(depot_id)
                     .and_then(number_or_string)
                     .filter(|owner| !owner.is_empty()),
+                os_list: depot_config_field(depot_object, "oslist"),
+                os_arch: depot_config_field(depot_object, "osarch"),
+                language: depot_config_field(depot_object, "language"),
             });
         }
     }
@@ -503,6 +521,9 @@ pub fn parse_app_info(appid: &str, branch: &str, json: &str) -> Result<AppInfo, 
                 .and_then(number_or_string)
                 .and_then(|size| size.parse::<u64>().ok()),
             shared_owner: Some(owner),
+            os_list: depot_object.and_then(|depot| depot_config_field(depot, "oslist")),
+            os_arch: depot_object.and_then(|depot| depot_config_field(depot, "osarch")),
+            language: depot_object.and_then(|depot| depot_config_field(depot, "language")),
         });
     }
     depots.sort_by_key(|depot| depot.depot_id.parse::<u64>().unwrap_or(u64::MAX));
@@ -520,6 +541,55 @@ pub fn parse_app_info(appid: &str, branch: &str, json: &str) -> Result<AppInfo, 
 pub fn fetch_app_info(appid: &str, branch: &str, lookup: &Lookup) -> Result<AppInfo, String> {
     let body = app_info_text(appid, lookup)?;
     parse_app_info(appid, branch, &body)
+}
+
+pub fn parse_app_name(appid: &str, json: &str) -> Result<String, String> {
+    let root: Value =
+        serde_json::from_str(json).map_err(|error| format!("invalid appinfo JSON: {error}"))?;
+    if let Some(status) = root.get("status").and_then(Value::as_str) {
+        if status != "success" {
+            return Err(format!("appinfo unavailable for {appid}"));
+        }
+    }
+    let name = root
+        .get("data")
+        .and_then(|data| data.get(appid))
+        .and_then(|app| app.pointer("/common/name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| format!("app name not found for {appid}"))?;
+    Ok(name.to_string())
+}
+
+pub fn fetch_app_name(appid: &str) -> Result<String, String> {
+    let url = format!("{INFO_URL}/{appid}");
+    let body = get_text(&url)?;
+    parse_app_name(appid, &body)
+}
+
+/// Fetches Steam app names for unnamed DLC depots that are absent from `known`.
+/// Network errors for individual DLCs are ignored so packing can continue.
+pub fn resolve_dlc_names(
+    depots: &[DepotEntry],
+    known: &crate::depots::DepotNames,
+) -> HashMap<String, String> {
+    let mut names = HashMap::new();
+    for depot in depots {
+        if known.get(&depot.depot_id).is_some() || !depot.name.trim().is_empty() {
+            continue;
+        }
+        let Some(dlc_appid) = depot.dlc_appid.as_deref().filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        if names.contains_key(dlc_appid) {
+            continue;
+        }
+        if let Ok(name) = fetch_app_name(dlc_appid) {
+            names.insert(dlc_appid.to_string(), name);
+        }
+    }
+    names
 }
 
 pub fn parse_store_info(appid: &str, json: &str) -> Result<StoreInfo, String> {
@@ -762,6 +832,33 @@ mod tests {
         assert_eq!(info.depots[0].size_bytes, Some(1000));
         assert_eq!(info.depots[1].manifest_id, "22");
         assert_eq!(info.depots[1].shared_owner.as_deref(), Some("228980"));
+    }
+
+    #[test]
+    fn parses_depot_config_and_app_name() {
+        let json = r#"{
+          "status": "success",
+          "data": { "392160": {
+            "common": {"name": "X4: Foundations"},
+            "depots": {
+              "branches": {"public": {"buildid": "10", "timeupdated": "0"}},
+              "392164": {
+                "config": {"oslist": "linux", "osarch": "64", "language": "french"},
+                "manifests": {"public": {"gid": "11"}}
+              },
+              "1990040": {
+                "dlcappid": "1990040",
+                "manifests": {"public": {"gid": "22"}}
+              }
+            }
+          }}
+        }"#;
+        let info = parse_app_info("392160", "public", json).unwrap();
+        assert_eq!(info.depots[0].os_list.as_deref(), Some("linux"));
+        assert_eq!(info.depots[0].os_arch.as_deref(), Some("64"));
+        assert_eq!(info.depots[0].language.as_deref(), Some("french"));
+        assert_eq!(info.depots[1].dlc_appid.as_deref(), Some("1990040"));
+        assert_eq!(parse_app_name("392160", json).unwrap(), "X4: Foundations");
     }
 
     #[test]
