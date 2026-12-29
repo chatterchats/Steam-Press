@@ -8,6 +8,11 @@ All notable changes are documented here. The format follows
 
 ### Added
 
+- Optional Steam patch notes in release info files (off by default): fetches the
+  latest Steam Community patch notes (falling back to the latest official
+  announcement), converts Steam BBCode to phpBB, and includes them in a
+  `Patch Notes` spoiler block (also available as `{{patch_notes}}` in custom
+  templates). Enable via Settings (`includepatchnotes`) or `--patch-notes`.
 - Depots missing from `depots.ini` now resolve DLC titles via Steam's app info
   (`dlcappid`) and fall back to readable names built from the app title and
   depot OS, architecture, and language metadata instead of literal `DepotName`.

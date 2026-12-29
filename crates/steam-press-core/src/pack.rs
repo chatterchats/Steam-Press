@@ -12,7 +12,7 @@ use crate::downloader::{
 use crate::events::{CancellationToken, EventSink, FinishStatus, PackEvent, Stage};
 use crate::naming;
 use crate::queue::GameJob;
-use crate::steam::{self, DepotEntry, StoreInfo};
+use crate::steam::{self, DepotEntry, PatchNotes, StoreInfo};
 use crate::template::{self, TemplateData, TemplateDepot};
 use crate::tooling;
 use crate::verify::{self, Inventory, VerifyError};
@@ -37,6 +37,7 @@ pub struct Preflight {
     pub build_time: Option<DateTime<Utc>>,
     pub depots: Vec<DepotEntry>,
     pub store: Option<StoreInfo>,
+    pub patch_notes: Option<PatchNotes>,
     pub dlc: Vec<dlc::Candidate>,
 }
 
@@ -236,7 +237,11 @@ pub struct Packer {
 impl Packer {
     pub fn new(options: PackOptions) -> Self {
         let lookup = Lookup::new(&options.paths, &options.settings, &options.credentials);
-        Self::with_preflight(options, Arc::new(move |job| fetch_preflight(job, &lookup)))
+        let include_patch_notes = options.settings.include_patch_notes;
+        Self::with_preflight(
+            options,
+            Arc::new(move |job| fetch_preflight(job, &lookup, include_patch_notes)),
+        )
     }
 
     pub fn with_preflight(options: PackOptions, preflight: PreflightFn) -> Self {
@@ -878,6 +883,14 @@ impl Packer {
             upload_date: Utc::now().format("%Y-%m-%d").to_string(),
             depots: template_depots.clone(),
             delta_from_build: delta_from_build.clone(),
+            patch_notes: if self.options.settings.include_patch_notes {
+                preflight
+                    .patch_notes
+                    .as_ref()
+                    .map(template::format_patch_notes)
+            } else {
+                None
+            },
         };
 
         let release_stem = match &delta_from_build {
@@ -1055,7 +1068,11 @@ impl Packer {
     }
 }
 
-fn fetch_preflight(job: &GameJob, lookup: &Lookup) -> Result<Preflight, PipelineError> {
+fn fetch_preflight(
+    job: &GameJob,
+    lookup: &Lookup,
+    include_patch_notes: bool,
+) -> Result<Preflight, PipelineError> {
     // Archives are named after the build, so it must be known. Steam can hide
     // the branches that need a password.
     if job.branch_password.trim().is_empty() {
@@ -1066,6 +1083,11 @@ fn fetch_preflight(job: &GameJob, lookup: &Lookup) -> Result<Preflight, Pipeline
         steam::fetch_app_info(&job.appid, &job.branch, lookup).map_err(PipelineError::Steam)?;
     let app = steam::fetch_app(&job.appid, lookup).map_err(PipelineError::Steam)?;
     let store = steam::fetch_store_info(&job.appid).ok();
+    let patch_notes = if include_patch_notes {
+        steam::fetch_patch_notes(&job.appid).ok().flatten()
+    } else {
+        None
+    };
     Ok(Preflight {
         appid: info.appid,
         name: info.name,
@@ -1074,6 +1096,7 @@ fn fetch_preflight(job: &GameJob, lookup: &Lookup) -> Result<Preflight, Pipeline
         build_time: info.build_time,
         depots: info.depots,
         store,
+        patch_notes,
         dlc: dlc::candidates(&job.appid, job.platform, &app),
     })
 }
@@ -1438,6 +1461,7 @@ mod tests {
                 language: None,
             }],
             store: None,
+            patch_notes: None,
             dlc: Vec::new(),
         })
     }

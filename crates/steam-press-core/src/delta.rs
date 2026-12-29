@@ -2081,12 +2081,22 @@ fn write_delta_info_file(
                 upload_date: Utc::now().format("%Y-%m-%d").to_string(),
                 depots,
                 delta_from_build: Some(from_build.to_string()),
+                patch_notes: None,
             },
             Vec::new(),
             BTreeMap::new(),
         )
     };
     data.delta_from_build = Some(from_build.to_string());
+    if !settings.include_patch_notes {
+        data.patch_notes = None;
+    } else if data.patch_notes.is_none() && !data.app_id.is_empty() {
+        data.patch_notes = crate::steam::fetch_patch_notes(&data.app_id)
+            .ok()
+            .flatten()
+            .as_ref()
+            .map(template::format_patch_notes);
+    }
 
     let release_stem =
         naming::delta_release_stem(&data.game_name, from_build, &data.build_id, &data.branch);

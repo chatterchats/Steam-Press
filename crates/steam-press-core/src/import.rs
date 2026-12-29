@@ -211,7 +211,14 @@ pub fn import_local(
         }
     };
     let store = crate::steam::fetch_store_info(&options.appid).ok();
-    import_local_with_info(options, info, store, sink)
+    let patch_notes = if options.settings.include_patch_notes {
+        crate::steam::fetch_patch_notes(&options.appid)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    import_local_with_metadata(options, info, store, patch_notes, sink)
 }
 
 /// Testable import path with pre-fetched Steam metadata.
@@ -219,6 +226,16 @@ pub fn import_local_with_info(
     options: &ImportOptions,
     info: Option<AppInfo>,
     store: Option<StoreInfo>,
+    sink: EventSink,
+) -> Result<ImportOutcome, PipelineError> {
+    import_local_with_metadata(options, info, store, None, sink)
+}
+
+fn import_local_with_metadata(
+    options: &ImportOptions,
+    info: Option<AppInfo>,
+    store: Option<StoreInfo>,
+    patch_notes: Option<crate::steam::PatchNotes>,
     sink: EventSink,
 ) -> Result<ImportOutcome, PipelineError> {
     let started = Instant::now();
@@ -527,6 +544,11 @@ pub fn import_local_with_info(
             })
             .collect(),
         delta_from_build: delta_from_build.clone(),
+        patch_notes: if options.settings.include_patch_notes {
+            patch_notes.as_ref().map(template::format_patch_notes)
+        } else {
+            None
+        },
     };
     let custom_template = options
         .settings

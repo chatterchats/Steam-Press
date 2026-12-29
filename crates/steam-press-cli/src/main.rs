@@ -260,6 +260,12 @@ pub struct PackArgs {
     /// Store as an XDelta patch against the latest archived build when one exists.
     #[arg(long)]
     pub delta: bool,
+    /// Pull Steam patch notes into the generated release info files.
+    #[arg(long, conflicts_with = "no_patch_notes")]
+    pub patch_notes: bool,
+    /// Do not pull Steam patch notes into the generated release info files.
+    #[arg(long, conflicts_with = "patch_notes")]
+    pub no_patch_notes: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -289,6 +295,12 @@ pub struct ImportArgs {
     /// Store as an XDelta patch against the latest archived build when one exists.
     #[arg(long)]
     pub delta: bool,
+    /// Pull Steam patch notes into the generated release info files.
+    #[arg(long, conflicts_with = "no_patch_notes")]
+    pub patch_notes: bool,
+    /// Do not pull Steam patch notes into the generated release info files.
+    #[arg(long, conflicts_with = "patch_notes")]
+    pub no_patch_notes: bool,
 }
 
 #[derive(Debug, clap::Args)]

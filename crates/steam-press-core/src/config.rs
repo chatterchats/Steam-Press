@@ -136,6 +136,8 @@ pub struct Settings {
     pub include_dlc: bool,
     /// Store updates as sequential XDelta patches against the latest archived build.
     pub use_delta: bool,
+    /// Pull Steam patch notes into the generated release info files.
+    pub include_patch_notes: bool,
 }
 
 impl Default for Settings {
@@ -165,6 +167,7 @@ impl Default for Settings {
             check_library: true,
             include_dlc: true,
             use_delta: false,
+            include_patch_notes: false,
         }
     }
 }
@@ -235,6 +238,9 @@ impl Settings {
         if ini.get("SSP", "usedelta").is_some() {
             settings.use_delta = flag(&ini, "usedelta");
         }
+        if ini.get("SSP", "includepatchnotes").is_some() {
+            settings.include_patch_notes = flag(&ini, "includepatchnotes");
+        }
         if let Ok(margin) = text(&ini, "diskmarginmb").parse::<u64>() {
             settings.disk_margin_mb = margin;
         }
@@ -285,6 +291,11 @@ impl Settings {
             if self.include_dlc { "1" } else { "0" },
         );
         ini.set("SSP", "usedelta", if self.use_delta { "1" } else { "0" });
+        ini.set(
+            "SSP",
+            "includepatchnotes",
+            if self.include_patch_notes { "1" } else { "0" },
+        );
         ini.set("SSP", "diskmarginmb", &self.disk_margin_mb.to_string());
         ini.set("SSP", "key", &self.key);
 

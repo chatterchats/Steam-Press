@@ -2,6 +2,7 @@
 
 use crate::library::{read_records, Record};
 use crate::platform::Platform;
+use crate::steam::PatchNotes;
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -35,6 +36,9 @@ pub struct TemplateData {
     /// Base build ID when this release is an XDelta patch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_from_build: Option<String>,
+    /// Formatted phpBB patch notes pulled from Steam announcements.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch_notes: Option<String>,
 }
 
 impl TemplateData {
@@ -103,6 +107,189 @@ fn missing_description() -> &'static str {
     "A description could not be found for this game. Please add this manually."
 }
 
+const STEAM_CLAN_IMAGE_URL: &str = "https://clan.fastly.steamstatic.com/images";
+
+/// Extracts a double-quoted attribute value like `href="https://..."`.
+fn extract_quoted_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
+    let lower = attrs.to_ascii_lowercase();
+    let needle = format!("{name}=\"");
+    let start = lower.find(&needle)? + needle.len();
+    let rest = &attrs[start..];
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
+/// Converts Steam announcement BBCode into phpBB-friendly BBCode suitable for
+/// cs.rin.ru posts. Standard phpBB tags and unrecognized bracketed text (such
+/// as `[v1.2.3]`) are preserved verbatim.
+pub fn steam_bbcode_to_phpbb(input: &str) -> String {
+    let normalized = input
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace("{STEAM_CLAN_IMAGE}", STEAM_CLAN_IMAGE_URL)
+        .replace("{STEAM_CLAN_LOC_IMAGE}", STEAM_CLAN_IMAGE_URL);
+
+    let mut out = String::with_capacity(normalized.len());
+    let mut rest = normalized.as_str();
+    let mut skip_next_img_close = false;
+
+    while let Some(open) = rest.find('[') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find(']') else {
+            out.push_str(&rest[open..]);
+            rest = "";
+            break;
+        };
+        let raw_tag = &after_open[..close];
+        if raw_tag.contains('\n') || raw_tag.contains('[') {
+            out.push('[');
+            rest = after_open;
+            continue;
+        }
+        rest = &after_open[close + 1..];
+
+        let trimmed = raw_tag.trim();
+        let (closing, body) = match trimmed.strip_prefix('/') {
+            Some(inner) => (true, inner.trim()),
+            None => (false, trimmed),
+        };
+        let split_at = body
+            .find(|ch: char| ch == '=' || ch.is_ascii_whitespace())
+            .unwrap_or(body.len());
+        let name = body[..split_at].to_ascii_lowercase();
+        let attr = &body[split_at..];
+
+        if closing && name == "img" && skip_next_img_close {
+            skip_next_img_close = false;
+            continue;
+        }
+        skip_next_img_close = false;
+
+        match (closing, name.as_str()) {
+            (false, "h1") => out.push_str("[size=140][b]"),
+            (true, "h1") => out.push_str("[/b][/size]\n"),
+            (false, "h2") => out.push_str("[size=120][b]"),
+            (true, "h2") => out.push_str("[/b][/size]\n"),
+            (false, "h3") => out.push_str("[b]"),
+            (true, "h3") => out.push_str("[/b]\n"),
+            (false, "p") => {}
+            (true, "p") => out.push('\n'),
+            (false, "olist") => out.push_str("[list=1]"),
+            (true, "olist") => out.push_str("[/list]"),
+            (true, "*") => {}
+            (false, "strike") => out.push_str("[s]"),
+            (true, "strike") => out.push_str("[/s]"),
+            (false, "hr") => out.push_str("\n---\n"),
+            (true, "hr") => {}
+            (false, "noparse") | (true, "noparse") | (false, "carousel") | (true, "carousel") => {}
+            (false, "expand") => out.push_str("[spoiler]"),
+            (true, "expand") => out.push_str("[/spoiler]"),
+            (false, "previewyoutube") => {
+                if let Some(value) = attr.strip_prefix('=') {
+                    let id = value.split(';').next().unwrap_or("").trim();
+                    if !id.is_empty() {
+                        out.push_str(&format!("[url]https://www.youtube.com/watch?v={id}[/url]"));
+                    }
+                }
+            }
+            (true, "previewyoutube") => {}
+            (false, "dynamiclink") => {
+                if let Some(href) = extract_quoted_attr(attr, "href") {
+                    if !href.is_empty() {
+                        out.push_str(&format!("[url]{href}[/url]"));
+                    }
+                }
+            }
+            (true, "dynamiclink") => {}
+            (false, "img") if !attr.trim().is_empty() => {
+                if let Some(src) = extract_quoted_attr(attr, "src") {
+                    if !src.is_empty() {
+                        out.push_str(&format!("[img]{src}[/img]"));
+                        skip_next_img_close = true;
+                        continue;
+                    }
+                }
+                out.push('[');
+                out.push_str(raw_tag);
+                out.push(']');
+            }
+            (false, "table") | (true, "table") | (false, "tr") | (false, "td") => {}
+            (true, "tr") => out.push('\n'),
+            (false, "th") => out.push_str("[b]"),
+            (true, "th") => out.push_str("[/b] | "),
+            (true, "td") => out.push_str(" | "),
+            _ => {
+                out.push('[');
+                out.push_str(raw_tag);
+                out.push(']');
+            }
+        }
+    }
+    out.push_str(rest);
+
+    // Collapse runs of 3+ newlines into a single blank line.
+    let mut collapsed = String::with_capacity(out.len());
+    let mut blank_run = 0usize;
+    for line in out.lines() {
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() {
+            blank_run += 1;
+            if blank_run <= 1 && !collapsed.is_empty() {
+                collapsed.push('\n');
+            }
+        } else {
+            if !collapsed.is_empty() {
+                collapsed.push('\n');
+            }
+            blank_run = 0;
+            collapsed.push_str(trimmed);
+        }
+    }
+    collapsed.trim().to_string()
+}
+
+/// Formats Steam patch notes as phpBB BBCode ready to drop inside a spoiler.
+pub fn format_patch_notes(notes: &PatchNotes) -> String {
+    let mut header = String::new();
+    if !notes.title.trim().is_empty() {
+        header.push_str(&format!("[b]{}[/b]", notes.title.trim()));
+    }
+    if let Some(date) = notes.date {
+        if !header.is_empty() {
+            header.push(' ');
+        }
+        header.push_str(&format!("[i]({})[/i]", format_utc_datetime(date)));
+    }
+    let mut parts = Vec::new();
+    if !header.is_empty() {
+        parts.push(header);
+    }
+    if !notes.url.trim().is_empty() {
+        parts.push(format!("[url]{}[/url]", notes.url.trim()));
+    }
+    let body = steam_bbcode_to_phpbb(&notes.contents);
+    if !body.is_empty() {
+        if !parts.is_empty() {
+            parts.push(String::new());
+        }
+        parts.push(body);
+    }
+    parts.join("\n")
+}
+
+fn patch_notes_block(builds: &[TemplateData]) -> String {
+    let Some(notes) = builds
+        .iter()
+        .find_map(|build| build.patch_notes.as_deref())
+        .map(str::trim)
+        .filter(|notes| !notes.is_empty())
+    else {
+        return String::new();
+    };
+    format!("\n[spoiler=\"[color=white]Patch Notes[/color]\"]\n{notes}\n[/spoiler]\n")
+}
+
 /// Contents of the depot spoiler. Several systems each get a titled block; a
 /// single one keeps SuperSteamPacker's layout.
 fn depot_blocks(builds: &[TemplateData]) -> String {
@@ -150,10 +337,18 @@ pub fn render_builtin_rin(builds: &[TemplateData]) -> String {
         Some(_) => "(Clean Steam Files - XDelta Patch)".to_string(),
         None => "(Clean Steam Files)".to_string(),
     };
+    let patch_notes = patch_notes_block(builds);
+    let gap = if !patch_notes.is_empty() {
+        ""
+    } else if builds.len() > 1 {
+        "\n"
+    } else {
+        ""
+    };
     format!(
         "[url=][color=white][b]{game} {systems} [Branch: {branch}] {csf_note}[/b][/color][/url]\n\
 [size=85][color=white][b]Version:[/b] [i]{date} [Build {build}][/i][/color][/size]\n\n\
-[spoiler=\"[color=white]Depots & Manifests[/color]\"]{depots}[/spoiler]{gap}\
+[spoiler=\"[color=white]Depots & Manifests[/color]\"]{depots}[/spoiler]{patch_notes}{gap}\
 [color=white][b]Uploaded version:[/b] [i]{date} [Build {build}][/i][/color]",
         game = data.display_name(),
         systems = systems.join("/"),
@@ -161,7 +356,6 @@ pub fn render_builtin_rin(builds: &[TemplateData]) -> String {
         date = build_date(builds),
         build = data.build_id,
         depots = depot_blocks(builds),
-        gap = if builds.len() > 1 { "\n" } else { "" },
     )
 }
 
@@ -208,6 +402,14 @@ pub fn render_builtin_crew(builds: &[TemplateData]) -> String {
             )
         })
         .collect();
+    let patch_notes = patch_notes_block(builds);
+    let gap = if !patch_notes.is_empty() {
+        ""
+    } else if several {
+        "\n"
+    } else {
+        ""
+    };
     format!(
         "[img]https://steamcdn-a.akamaihd.net/steam/apps/{appid}/header.jpg[/img]\n\n\n\
 [color=red][b]About This Game:[/b][/color]\n\
@@ -220,13 +422,12 @@ pub fn render_builtin_crew(builds: &[TemplateData]) -> String {
 [list][color=yellow][b]Mirror 1[/b][/color]\n\
 {links}[/list]\n\n\n\
 [color=red][b]{game}[/b][/color]\n\
-[spoiler=\"[color=white]Depots & Manifests[/color]\"]{depots}[/spoiler]{gap}\
+[spoiler=\"[color=white]Depots & Manifests[/color]\"]{depots}[/spoiler]{patch_notes}{gap}\
 [color=white][b]Uploaded version:[/b] [i]{date} [Build {build}][/i][/color]",
         appid = data.app_id,
         game = game,
         links = links.join("\n"),
         depots = depot_blocks(builds),
-        gap = if several { "\n" } else { "" },
         date = build_date(builds),
         build = data.build_id,
     )
@@ -257,6 +458,10 @@ fn tokens(data: &TemplateData, depot: Option<&TemplateDepot>) -> Vec<(String, St
         ("{{filehost}}".to_string(), data.filehost.clone()),
         ("{{upload_date}}".to_string(), data.upload_date.clone()),
         ("{{depot_list}}".to_string(), data.depot_list()),
+        (
+            "{{patch_notes}}".to_string(),
+            data.patch_notes.clone().unwrap_or_default(),
+        ),
         (
             "{{primary_depot_id}}".to_string(),
             primary
@@ -432,6 +637,7 @@ mod tests {
                 manifest_id: "4851806656204679952".into(),
             }],
             delta_from_build: None,
+            patch_notes: None,
         }
     }
 
@@ -558,5 +764,52 @@ mod tests {
             format_utc_datetime(when),
             "November 13, 2026 - 09:05:03 UTC"
         );
+    }
+
+    #[test]
+    fn converts_steam_bbcode_to_phpbb() {
+        let input = "[h1]Major Update[/h1]\r\n[h2]Fixes[/h2]\n[p]Fixed [v1.2.3] crash.[/p]\n[list]\n[*]One[/*]\n[*]Two[/*]\n[/list]\n[olist][*]First[/*][/olist]\n[strike]Old[/strike]\n[img]{STEAM_CLAN_IMAGE}/123/pic.png[/img]\n[previewyoutube=dQw4w9WgXcQ;full][/previewyoutube]\n[dynamiclink href=\"https://example.com/notes\"][/dynamiclink]";
+        let converted = steam_bbcode_to_phpbb(input);
+        assert!(converted.contains("[size=140][b]Major Update[/b][/size]"));
+        assert!(converted.contains("[size=120][b]Fixes[/b][/size]"));
+        assert!(converted.contains("Fixed [v1.2.3] crash."));
+        assert!(converted.contains("[*]One"));
+        assert!(!converted.contains("[/*]"));
+        assert!(converted.contains("[list=1][*]First[/list]"));
+        assert!(converted.contains("[s]Old[/s]"));
+        assert!(
+            converted.contains("[img]https://clan.fastly.steamstatic.com/images/123/pic.png[/img]")
+        );
+        assert!(converted.contains("[url]https://www.youtube.com/watch?v=dQw4w9WgXcQ[/url]"));
+        assert!(converted.contains("[url]https://example.com/notes[/url]"));
+    }
+
+    #[test]
+    fn renders_patch_notes_spoiler_and_custom_token() {
+        use chrono::TimeZone;
+        let notes = PatchNotes {
+            title: "Patch 1.1".into(),
+            url: "https://store.steampowered.com/news/app/2379780/view/42".into(),
+            date: Some(Utc.with_ymd_and_hms(2026, 12, 29, 12, 0, 0).unwrap()),
+            contents: "[h2]Changes[/h2][list][*]Faster loading[/*][/list]".into(),
+        };
+        let formatted = format_patch_notes(&notes);
+        let data = TemplateData {
+            patch_notes: Some(formatted.clone()),
+            ..sample_template_data()
+        };
+
+        let rin = render_builtin_rin(std::slice::from_ref(&data));
+        assert!(rin.contains("[spoiler=\"[color=white]Patch Notes[/color]\"]"));
+        assert!(rin.contains("[b]Patch 1.1[/b] [i](December 29, 2026 - 12:00:00 UTC)[/i]"));
+        assert!(rin.contains("[url]https://store.steampowered.com/news/app/2379780/view/42[/url]"));
+        assert!(rin.contains("[size=120][b]Changes[/b][/size]"));
+        assert!(rin.contains("[*]Faster loading"));
+
+        let crew = render_builtin_crew(std::slice::from_ref(&data));
+        assert!(crew.contains("[spoiler=\"[color=white]Patch Notes[/color]\"]"));
+
+        let custom = render_custom("Notes:\n{{patch_notes}}", &data);
+        assert_eq!(custom, format!("Notes:\n{formatted}"));
     }
 }
