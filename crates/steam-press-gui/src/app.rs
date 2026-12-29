@@ -17,6 +17,7 @@ use steam_press_core::check::{self, ArchiveKey};
 use steam_press_core::compressor::Compressor;
 use steam_press_core::config::{Paths, Settings};
 use steam_press_core::credentials::{CredentialStore, SavedCredentials};
+use steam_press_core::delta::{self, BuildVersion, ChainConvertReport, ConvertChainOptions};
 use steam_press_core::depots::DepotNames;
 use steam_press_core::downloader::qr_login::{self, QrCode};
 use steam_press_core::downloader::steamcmd::Lookup;
@@ -147,8 +148,11 @@ struct RestoreDialog {
     name: String,
     appid: String,
     systems: Vec<(Platform, ArchiveKey)>,
+    /// Available archived builds for each system, newest first.
+    builds: Vec<Vec<BuildVersion>>,
     libraries: Vec<SteamLibrary>,
     system: usize,
+    build: usize,
     library: usize,
     /// Set while the game is being restored.
     running: Option<(Receiver<RestoreMessage>, CancellationToken)>,
@@ -159,6 +163,27 @@ struct RestoreDialog {
 enum RestoreMessage {
     Progress(String),
     Finished(Result<Restored, String>),
+}
+
+/// Dialog for progressively converting full archives into a sequential XDelta chain.
+struct DeltaChainDialog {
+    name: String,
+    appid: String,
+    branch: String,
+    systems: Vec<(Platform, PathBuf)>,
+    /// Discovered builds per system, oldest first.
+    builds: Vec<Vec<BuildVersion>>,
+    system: usize,
+    base_build: usize,
+    prune: bool,
+    running: Option<(Receiver<DeltaChainMessage>, CancellationToken)>,
+    message: String,
+    error: Option<String>,
+}
+
+enum DeltaChainMessage {
+    Progress(String),
+    Finished(Result<ChainConvertReport, String>),
 }
 
 /// Settings a folder can be picked for.
@@ -350,6 +375,7 @@ pub struct SteamPressApp {
     installed_status: HashMap<String, EntryStatus>,
     installed_filter: String,
     restore: Option<RestoreDialog>,
+    delta_chain: Option<DeltaChainDialog>,
     /// What went wrong since the start, even when no result could be saved.
     archive_errors: HashMap<ArchiveKey, String>,
     /// For the archives that do not use the one of the settings. Never saved.
@@ -375,6 +401,7 @@ pub struct SteamPressApp {
     depotdownloader_text: String,
     sevenzip_text: String,
     rar_text: String,
+    xdelta_text: String,
     template_text: String,
     custom_options_text: String,
     stage: String,
@@ -451,13 +478,28 @@ fn back_up(options: &ImportOptions, sender: &mpsc::Sender<WorkerEvent>) {
 }
 
 impl RestoreDialog {
-    fn new(game: &LibraryGame) -> Self {
+    fn new(game: &LibraryGame, paths: &Paths) -> Self {
         let systems: Vec<_> = game
             .systems
             .iter()
             .map(|system| {
                 let archive = (system.directory.clone(), system.archive.clone());
                 (system.platform, archive)
+            })
+            .collect();
+        let builds: Vec<Vec<BuildVersion>> = game
+            .systems
+            .iter()
+            .map(|system| {
+                let mut found = delta::discover_builds(
+                    paths,
+                    &system.directory,
+                    Some(&game.appid),
+                    Some(system.platform),
+                    Some(&game.branch),
+                );
+                found.reverse();
+                found
             })
             .collect();
         // The version made for this computer, when there is one.
@@ -474,8 +516,64 @@ impl RestoreDialog {
                 .position(|(platform, _)| native(platform))
                 .unwrap_or(0),
             systems,
+            builds,
             libraries: restore::steam_libraries(),
+            build: 0,
             library: 0,
+            running: None,
+            message: String::new(),
+            error: None,
+        }
+    }
+
+    fn selected_archive(&self) -> Option<ArchiveKey> {
+        if let Some(selected) = self
+            .builds
+            .get(self.system)
+            .and_then(|list| list.get(self.build))
+        {
+            return Some((selected.directory.clone(), selected.stem.clone()));
+        }
+        self.systems
+            .get(self.system)
+            .map(|(_, archive)| archive.clone())
+    }
+}
+
+impl DeltaChainDialog {
+    fn new(game: &LibraryGame, paths: &Paths) -> Self {
+        let systems: Vec<(Platform, PathBuf)> = game
+            .systems
+            .iter()
+            .map(|system| (system.platform, system.directory.clone()))
+            .collect();
+        let builds: Vec<Vec<BuildVersion>> = game
+            .systems
+            .iter()
+            .map(|system| {
+                delta::discover_builds(
+                    paths,
+                    &system.directory,
+                    Some(&game.appid),
+                    Some(system.platform),
+                    Some(&game.branch),
+                )
+            })
+            .collect();
+        let system = builds.iter().position(|list| list.len() > 1).unwrap_or(0);
+        let base_build = builds
+            .get(system)
+            .and_then(|list| list.iter().position(|build| !build.is_delta))
+            .unwrap_or(0);
+        Self {
+            name: game.name.clone(),
+            appid: game.appid.clone(),
+            branch: game.branch.clone(),
+            systems,
+            builds,
+            system,
+            base_build,
+            prune: false,
             running: None,
             message: String::new(),
             error: None,
@@ -535,6 +633,7 @@ impl SteamPressApp {
         let depotdownloader_text = path_text(settings.depotdownloader_path.as_ref());
         let sevenzip_text = path_text(settings.sevenzip_path.as_ref());
         let rar_text = path_text(settings.rar_path.as_ref());
+        let xdelta_text = path_text(settings.xdelta_path.as_ref());
         let template_text = path_text(settings.template.as_ref());
         let custom_options_text = settings.custom_compress_options.clone().unwrap_or_default();
         let queue_file = paths.config_dir.join("queue.sspq");
@@ -588,6 +687,7 @@ impl SteamPressApp {
             installed_status: HashMap::new(),
             installed_filter: String::new(),
             restore: None,
+            delta_chain: None,
             archive_errors: HashMap::new(),
             archive_password: String::new(),
             library_auto: true,
@@ -607,6 +707,7 @@ impl SteamPressApp {
             depotdownloader_text,
             sevenzip_text,
             rar_text,
+            xdelta_text,
             template_text,
             custom_options_text,
             stage: "Idle".to_string(),
@@ -697,8 +798,8 @@ impl SteamPressApp {
         let Some(dialog) = &mut self.restore else {
             return;
         };
-        let (Some((_, archive)), Some(library)) = (
-            dialog.systems.get(dialog.system).cloned(),
+        let (Some(archive), Some(library)) = (
+            dialog.selected_archive(),
             dialog.libraries.get(dialog.library).cloned(),
         ) else {
             return;
@@ -777,7 +878,27 @@ impl SteamPressApp {
                 ui.add_enabled_ui(idle, |ui| {
                     ui.label(field_label(palette, "Version"));
                     for (index, (platform, _)) in dialog.systems.iter().enumerate() {
-                        ui.radio_value(&mut dialog.system, index, platform.label());
+                        if ui
+                            .radio_value(&mut dialog.system, index, platform.label())
+                            .changed()
+                        {
+                            dialog.build = 0;
+                        }
+                    }
+                    if let Some(builds) = dialog.builds.get(dialog.system) {
+                        if builds.len() > 1 {
+                            ui.add_space(8.0);
+                            ui.label(field_label(palette, "Build"));
+                            for (index, build) in builds.iter().enumerate() {
+                                let kind = if build.is_delta { "xdelta" } else { "full" };
+                                let label = format!(
+                                    "Build {} ({kind}, {})",
+                                    build.build_id,
+                                    file_size(build.size)
+                                );
+                                ui.radio_value(&mut dialog.build, index, label);
+                            }
+                        }
                     }
                     ui.add_space(8.0);
                     ui.label(field_label(palette, "Steam library"));
@@ -836,6 +957,211 @@ impl SteamPressApp {
         }
         if close {
             self.restore = None;
+        }
+    }
+
+    fn start_delta_chain(&mut self) {
+        let Some(dialog) = &mut self.delta_chain else {
+            return;
+        };
+        let Some((platform, directory)) = dialog.systems.get(dialog.system).cloned() else {
+            return;
+        };
+        let base_build = dialog
+            .builds
+            .get(dialog.system)
+            .and_then(|list| list.get(dialog.base_build))
+            .map(|build| build.build_id.clone());
+        let (sender, receiver) = mpsc::channel();
+        let cancel = CancellationToken::new();
+        let settings = self.settings.clone();
+        let paths = self.paths.clone();
+        let appid = dialog.appid.clone();
+        let branch = dialog.branch.clone();
+        let password = (!self.archive_password.is_empty()).then(|| self.archive_password.clone());
+        let prune = dialog.prune;
+        let token = cancel.clone();
+        dialog.error = None;
+        dialog.message = "Preparing XDelta chain conversion...".to_string();
+        dialog.running = Some((receiver, cancel));
+        std::thread::spawn(move || {
+            let progress_sender = sender.clone();
+            let sink = EventSink::new(move |event| {
+                if let PackEvent::Log(line) = event {
+                    let _ = progress_sender.send(DeltaChainMessage::Progress(line));
+                }
+            });
+            let result = delta::convert_chain(
+                &ConvertChainOptions {
+                    settings: &settings,
+                    paths: &paths,
+                    directory: &directory,
+                    appid: Some(&appid),
+                    platform: Some(platform),
+                    branch: Some(&branch),
+                    base_build: base_build.as_deref(),
+                    password: password.as_deref(),
+                    prune,
+                },
+                &token,
+                &sink,
+            )
+            .map_err(|error| error.to_string());
+            let _ = sender.send(DeltaChainMessage::Finished(result));
+        });
+    }
+
+    fn delta_chain_dialog(&mut self, context: &egui::Context, palette: &Palette) {
+        let Some(dialog) = &mut self.delta_chain else {
+            return;
+        };
+        let messages: Vec<DeltaChainMessage> = dialog
+            .running
+            .iter()
+            .flat_map(|(receiver, _)| receiver.try_iter())
+            .collect();
+        let mut done = None;
+        for message in messages {
+            match message {
+                DeltaChainMessage::Progress(message) => dialog.message = message,
+                DeltaChainMessage::Finished(result) => {
+                    dialog.running = None;
+                    match result {
+                        Ok(report) => {
+                            let converted =
+                                report.steps.iter().filter(|step| !step.skipped).count();
+                            let saved = report
+                                .total_old_bytes
+                                .saturating_sub(report.total_delta_bytes);
+                            let summary = if converted == 0 {
+                                format!(
+                                    "{}: all builds after {} are already XDelta patches.",
+                                    dialog.name, report.base_build
+                                )
+                            } else {
+                                format!(
+                                    "{}: created {converted} verified XDelta patch(es) from build {} (saved {}).",
+                                    dialog.name,
+                                    report.base_build,
+                                    file_size(saved)
+                                )
+                            };
+                            done = Some(summary);
+                        }
+                        Err(error) => dialog.error = Some(error),
+                    }
+                }
+            }
+        }
+        if let Some(message) = done {
+            self.push_log(LogLevel::Success, message.clone());
+            self.status_message = Some(message);
+            self.delta_chain = None;
+            self.reload_library();
+            return;
+        }
+
+        let (mut start, mut close) = (false, false);
+        egui::Window::new(format!("XDelta Chain — {}", dialog.name))
+            .id(egui::Id::new("delta-chain"))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(480.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(context, |ui| {
+                ui.set_max_width(480.0);
+                let idle = dialog.running.is_none();
+                let mut can_convert = false;
+                ui.add_enabled_ui(idle, |ui| {
+                    if dialog.systems.len() > 1 {
+                        ui.label(field_label(palette, "Version"));
+                        for (index, (platform, _)) in dialog.systems.iter().enumerate() {
+                            if ui
+                                .radio_value(&mut dialog.system, index, platform.label())
+                                .changed()
+                            {
+                                dialog.base_build = dialog
+                                    .builds
+                                    .get(index)
+                                    .and_then(|list| list.iter().position(|b| !b.is_delta))
+                                    .unwrap_or(0);
+                            }
+                        }
+                        ui.add_space(8.0);
+                    }
+                    ui.label(field_label(palette, "Base build (start of forward chain)"));
+                    if let Some(builds) = dialog.builds.get(dialog.system) {
+                        can_convert = builds.len() > 1 && dialog.base_build + 1 < builds.len();
+                        for (index, build) in builds.iter().enumerate() {
+                            let kind = if build.is_delta { "xdelta" } else { "full" };
+                            let label = format!(
+                                "Build {} ({kind}, {})",
+                                build.build_id,
+                                file_size(build.size)
+                            );
+                            ui.radio_value(&mut dialog.base_build, index, label);
+                        }
+                        if builds.len() <= 1 {
+                            ui.label(
+                                egui::RichText::new("Need at least two builds to create a chain.")
+                                    .size(11.5)
+                                    .color(palette.muted),
+                            );
+                        }
+                    }
+                    ui.add_space(8.0);
+                    ui.checkbox(&mut dialog.prune, "Delete replaced full archives after verification")
+                        .on_hover_text(
+                            "Each patch is replayed and verified byte-for-byte and against Steam \
+                             depot manifests before any original archive is removed.",
+                        );
+                    ui.add_space(8.0);
+                    ui.label(field_label(palette, "Password"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.archive_password)
+                            .password(true)
+                            .hint_text("if it is not the one in Settings"),
+                    );
+                });
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Progressively creates per-file XDelta3 patches for every build after the \
+                         chosen base. Each patch includes README-XDELTA.txt with apply instructions.",
+                    )
+                    .size(11.5)
+                    .color(palette.muted),
+                );
+                if let Some(error) = &dialog.error {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(error).size(11.5).color(palette.danger));
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if let Some((_, cancel)) = &dialog.running {
+                        ui.spinner();
+                        ui.label(&dialog.message);
+                        if secondary_button(ui, palette, icons::STOP, "Cancel").clicked() {
+                            cancel.cancel();
+                        }
+                        return;
+                    }
+                    start = primary_button(
+                        ui,
+                        palette,
+                        icons::PACKAGE,
+                        "Convert chain",
+                        can_convert,
+                    )
+                    .clicked();
+                    close = secondary_button(ui, palette, icons::X, "Close").clicked();
+                });
+            });
+        if start {
+            self.start_delta_chain();
+        }
+        if close {
+            self.delta_chain = None;
         }
     }
 
@@ -1601,6 +1927,7 @@ impl SteamPressApp {
             depotdownloader_path: path_or_none(&self.depotdownloader_text),
             sevenzip_path: path_or_none(&self.sevenzip_text),
             rar_path: path_or_none(&self.rar_text),
+            xdelta_path: path_or_none(&self.xdelta_text),
             template: path_or_none(&self.template_text),
             custom_compress_options: (!custom.is_empty()).then(|| custom.to_string()),
             // A QR sign-in decides by itself; it is not a preference.
@@ -1671,6 +1998,7 @@ impl SteamPressApp {
         self.depotdownloader_text = path_text(saved.depotdownloader_path.as_ref());
         self.sevenzip_text = path_text(saved.sevenzip_path.as_ref());
         self.rar_text = path_text(saved.rar_path.as_ref());
+        self.xdelta_text = path_text(saved.xdelta_path.as_ref());
         self.template_text = path_text(saved.template.as_ref());
         self.custom_options_text = saved.custom_compress_options.clone().unwrap_or_default();
         if !self.login.uses_qr() {
@@ -2349,6 +2677,7 @@ impl SteamPressApp {
         let mut ignore = None;
         let mut verify = None;
         let mut restore = None;
+        let mut delta_chain = None;
         let verifying = self.archive_check.as_ref().map(|check| check.left);
         let checking = self.library_check.as_ref().map(|check| check.progress);
         let outdated: Vec<GameJob> = self
@@ -2499,7 +2828,18 @@ impl SteamPressApp {
                                 .on_hover_text("Put the game back into a Steam library")
                                 .clicked()
                         {
-                            restore = Some(RestoreDialog::new(game));
+                            restore = Some(RestoreDialog::new(game, &self.paths));
+                        }
+                        if self.delta_chain.is_none()
+                            && (game.older_archives > 0
+                                || game.systems.iter().any(|s| s.delta_chain_len > 0))
+                            && secondary_button(ui, palette, icons::PACKAGE, "XDelta")
+                                .on_hover_text(
+                                    "Convert multiple builds into a sequential XDelta3 patch chain",
+                                )
+                                .clicked()
+                        {
+                            delta_chain = Some(DeltaChainDialog::new(game, &self.paths));
                         }
                         if verifying.is_none()
                             && secondary_button(ui, palette, icons::CHECK, "Verify")
@@ -2599,12 +2939,24 @@ impl SteamPressApp {
                             } else {
                                 ui.label("");
                             }
-                            let origin = if system.from_script {
-                                "steam-clean-backup.sh"
-                            } else {
-                                ""
-                            };
-                            ui.label(cell(origin.to_string(), palette.muted));
+                            let mut origin_parts = Vec::new();
+                            if system.delta_chain_len > 0 {
+                                let hops = if system.delta_chain_len == 1 {
+                                    "1 patch".to_string()
+                                } else {
+                                    format!("{} patches", system.delta_chain_len)
+                                };
+                                match &system.base_build_id {
+                                    Some(base) => {
+                                        origin_parts.push(format!("xdelta ({hops} from {base})"))
+                                    }
+                                    None => origin_parts.push(format!("xdelta ({hops})")),
+                                }
+                            }
+                            if system.from_script {
+                                origin_parts.push("steam-clean-backup.sh".to_string());
+                            }
+                            ui.label(cell(origin_parts.join(" · "), palette.muted));
                             ui.end_row();
                         }
                     });
@@ -2640,6 +2992,9 @@ impl SteamPressApp {
         }
         if restore.is_some() {
             self.restore = restore;
+        }
+        if delta_chain.is_some() {
+            self.delta_chain = delta_chain;
         }
         None
     }
@@ -3540,6 +3895,13 @@ impl SteamPressApp {
                 .on_hover_text(
                     "Only the ones your account owns. Needs DepotDownloader; SteamCMD chooses by itself.",
                 );
+                ui.checkbox(
+                    &mut self.settings.use_delta,
+                    "Store updates as sequential XDelta patches",
+                )
+                .on_hover_text(
+                    "Diffs new builds per-file against the latest archived build with xdelta3 instead of storing another full copy.",
+                );
             });
 
             card(&mut columns[1], palette, |ui| {
@@ -3610,6 +3972,13 @@ impl SteamPressApp {
                 ui.add_space(10.0);
                 ui.label(field_label(palette, "RAR"));
                 ui.add(egui::TextEdit::singleline(&mut self.rar_text).desired_width(f32::INFINITY));
+                ui.add_space(10.0);
+                ui.label(field_label(palette, "XDelta3"));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.xdelta_text)
+                        .hint_text("xdelta3 in PATH")
+                        .desired_width(f32::INFINITY),
+                );
                 ui.add_space(10.0);
                 ui.label(field_label(palette, "Release template"));
                 ui.add(
@@ -3885,6 +4254,7 @@ impl SteamPressApp {
         self.poll_archive_check();
         self.poll_folder_pick();
         self.restore_dialog(context, &palette);
+        self.delta_chain_dialog(context, &palette);
         self.poll_qr_login();
         self.poll_update(context);
         if !self.update_started {
@@ -4662,6 +5032,7 @@ mod tests {
             archive: "Game.Build.1.Win64.public",
             known_depots: &[],
             dlc_apps: &std::collections::BTreeMap::new(),
+            delta_from: None,
         };
         std::fs::create_dir_all(release.output_dir.join(release.archive)).unwrap();
         let data = steam_press_core::template::TemplateData {
@@ -4680,7 +5051,7 @@ mod tests {
         app.poll_library();
         assert!(app.library_check.is_none());
 
-        app.restore = Some(RestoreDialog::new(&app.library[0]));
+        app.restore = Some(RestoreDialog::new(&app.library[0], &app.paths));
         app.library[0].systems[0].status = ArchiveStatus::Outdated;
         app.tab = Tab::Library;
         let context = egui::Context::default();

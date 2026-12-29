@@ -287,6 +287,22 @@ pub fn import_local_with_info(
             ));
         }
     }
+    if options.settings.use_delta {
+        if let Some(existing) = crate::delta::existing_build(
+            &options.paths,
+            &output_dir,
+            &options.appid,
+            platform,
+            &options.branch,
+            &build_id,
+        ) {
+            return Ok(ImportOutcome::skipped(
+                existing.stem.clone(),
+                archive::archive_path(&output_dir, &existing.stem, options.settings.compressor),
+                started.elapsed(),
+            ));
+        }
+    }
 
     sink.emit(PackEvent::Stage {
         job: stem.clone(),
@@ -379,26 +395,69 @@ pub fn import_local_with_info(
     acf::write_acf(&temp.join("steamapps"), &acf_job)
         .map_err(|error| PipelineError::Archive(format!("manifest: {error}")))?;
 
-    sink.emit(PackEvent::Stage {
-        job: stem.clone(),
-        stage: Stage::Archive,
-        message: "Creating the archive".to_string(),
-    });
-    let output = match compress_directory(
-        &options.settings,
-        &output_dir,
-        &stem,
-        &temp,
-        &options.cancel,
-        &sink,
-    )
-    .map_err(|error| PipelineError::Invalid(error.to_string()))?
-    {
-        CompressOutcome::Done(path) => path,
-        CompressOutcome::Cancelled => {
-            let _ = fs::remove_dir_all(&work_dir);
-            return Err(PipelineError::Invalid("import cancelled".to_string()));
+    let delta_parent = if options.settings.use_delta {
+        crate::delta::latest_parent_build(
+            &options.paths,
+            &output_dir,
+            &options.appid,
+            platform,
+            &options.branch,
+            &build_id,
+        )
+    } else {
+        None
+    };
+
+    let (final_stem, output, delta_from, delta_from_build) = if let Some(parent) = delta_parent {
+        sink.emit(PackEvent::Stage {
+            job: stem.clone(),
+            stage: Stage::Archive,
+            message: format!("Creating XDelta patch from build {}", parent.build_id),
+        });
+        match crate::delta::pack_against_parent(
+            &options.settings,
+            &options.paths,
+            &output_dir,
+            &temp,
+            &parent,
+            &options.appid,
+            &name,
+            platform,
+            &options.branch,
+            &build_id,
+            &stem,
+            &options.cancel,
+            &sink,
+        ) {
+            Ok((delta_stem, path)) => (delta_stem, path, Some(parent.stem), Some(parent.build_id)),
+            Err(error) => {
+                let _ = fs::remove_dir_all(&work_dir);
+                return Err(error);
+            }
         }
+    } else {
+        sink.emit(PackEvent::Stage {
+            job: stem.clone(),
+            stage: Stage::Archive,
+            message: "Creating the archive".to_string(),
+        });
+        let output = match compress_directory(
+            &options.settings,
+            &output_dir,
+            &stem,
+            &temp,
+            &options.cancel,
+            &sink,
+        )
+        .map_err(|error| PipelineError::Invalid(error.to_string()))?
+        {
+            CompressOutcome::Done(path) => path,
+            CompressOutcome::Cancelled => {
+                let _ = fs::remove_dir_all(&work_dir);
+                return Err(PipelineError::Invalid("import cancelled".to_string()));
+            }
+        };
+        (stem.clone(), output, None, None)
     };
 
     sink.emit(PackEvent::Stage {
@@ -448,6 +507,7 @@ pub fn import_local_with_info(
                 manifest_id: depot.manifest_id.clone(),
             })
             .collect(),
+        delta_from_build: delta_from_build.clone(),
     };
     let custom_template = options
         .settings
@@ -467,13 +527,18 @@ pub fn import_local_with_info(
         .filter(|(depot_id, ..)| !known_depots.is_empty() && !known_depots.contains(depot_id))
         .filter_map(|(depot_id, _, dlc)| Some((depot_id.clone(), dlc.clone()?)))
         .collect();
+    let release_stem = match &delta_from_build {
+        Some(from) => naming::delta_release_stem(&name, from, &build_id, &options.branch),
+        None => naming::release_stem(&name, &build_id, &options.branch),
+    };
     let release = template::Release {
         output_dir: &output_dir,
         records_dir: &options.paths.releases_dir(),
-        stem: &naming::release_stem(&name, &build_id, &options.branch),
-        archive: &stem,
+        stem: &release_stem,
+        archive: &final_stem,
         known_depots: &known_depots,
         dlc_apps: &dlc_apps,
+        delta_from: delta_from.as_deref(),
     };
     template::write_info_files(
         &release,
@@ -483,22 +548,26 @@ pub fn import_local_with_info(
     )
     .map_err(PipelineError::Template)?;
 
-    let manifest = if output.is_dir() {
+    let manifest = if output.is_dir() && delta_from.is_none() {
         Some(output.join(format!("steamapps/appmanifest_{}.acf", options.appid)))
     } else {
         None
     };
     let _ = fs::remove_dir_all(&work_dir);
     sink.emit(PackEvent::Finished {
-        job: stem.clone(),
+        job: final_stem.clone(),
         status: FinishStatus::Completed,
-        outcome: "Imported from a local installation".to_string(),
+        outcome: if delta_from.is_some() {
+            "Imported as an XDelta patch from a local installation".to_string()
+        } else {
+            "Imported from a local installation".to_string()
+        },
         output: Some(output.clone()),
     });
 
     Ok(ImportOutcome {
         status: PackStatus::Completed,
-        stem,
+        stem: final_stem,
         output: Some(output),
         manifest,
         copied_bytes,

@@ -188,7 +188,8 @@ fn restore_with(
 
     // On the same drive as the library, so that the game appears at once.
     let plain = request.directory.join(request.archive);
-    let (staging, contents) = if plain.is_dir() {
+    let is_delta = crate::delta::read_sidecar(request.directory, request.archive).is_some();
+    let (staging, contents) = if plain.is_dir() && !is_delta {
         progress("Copying and checking every file");
         let staging = Staging::new(steamapps).map_err(|error| error.to_string())?;
         let mut contents = check::verify_contents(&plain, cancel)?;
@@ -200,7 +201,11 @@ fn restore_with(
         contents.game = copy;
         (staging, contents)
     } else {
-        progress("Unpacking the archive");
+        progress(if is_delta {
+            "Unpacking base archive and applying XDelta patches"
+        } else {
+            "Unpacking the archive"
+        });
         let staging = check::unpack(
             request.settings,
             steamapps,

@@ -129,6 +129,7 @@ fn script_record(path: &Path) -> Option<Record> {
             .ok()?,
         known_depots: Vec::new(),
         dlc_apps: BTreeMap::new(),
+        delta_from: None,
         from_script: true,
         data: TemplateData {
             game_name: field("name").unwrap_or(name.game),
@@ -168,26 +169,32 @@ impl Verification {
 }
 
 fn fingerprint(directory: &Path, stem: &str) -> (u64, i64) {
-    let parts = [Compressor::SevenZip, Compressor::Rar]
-        .into_iter()
-        .filter_map(|compressor| archive::archive_parts(directory, stem, compressor).ok())
-        .flatten()
-        .chain(
-            [directory.join(stem)]
-                .into_iter()
-                .filter(|path| path.is_dir()),
-        );
+    let stems: Vec<String> = match crate::delta::resolve_chain(directory, stem) {
+        Ok(chain) => chain.all_stems().into_iter().map(str::to_string).collect(),
+        Err(_) => vec![stem.to_string()],
+    };
     let mut found = (0, 0);
-    for metadata in parts.filter_map(|part| fs::metadata(part).ok()) {
-        let modified = metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |time| time.as_secs() as i64);
-        if metadata.is_file() {
-            found.0 += metadata.len();
+    for stem in &stems {
+        let parts = [Compressor::SevenZip, Compressor::Rar]
+            .into_iter()
+            .filter_map(|compressor| archive::archive_parts(directory, stem, compressor).ok())
+            .flatten()
+            .chain(
+                [directory.join(stem)]
+                    .into_iter()
+                    .filter(|path| path.is_dir()),
+            );
+        for metadata in parts.filter_map(|part| fs::metadata(part).ok()) {
+            let modified = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |time| time.as_secs() as i64);
+            if metadata.is_file() {
+                found.0 += metadata.len();
+            }
+            found.1 = found.1.max(modified);
         }
-        found.1 = found.1.max(modified);
     }
     found
 }
@@ -262,7 +269,7 @@ pub fn verify_archive(
     cancel: &CancellationToken,
 ) -> Result<usize, VerifyError> {
     let plain = directory.join(stem);
-    if plain.is_dir() {
+    if plain.is_dir() && crate::delta::read_sidecar(directory, stem).is_none() {
         return verify_contents(&plain, cancel).map(|contents| contents.files);
     }
     let staging = unpack(settings, work_dir, directory, stem, password, cancel)?;
@@ -310,8 +317,66 @@ impl Drop for Staging {
     }
 }
 
-/// Checks the checksums of an archive and unpacks it below `parent`.
+/// Checks the checksums of an archive (or delta chain) and unpacks it below `parent`.
 pub(crate) fn unpack(
+    settings: &Settings,
+    parent: &Path,
+    directory: &Path,
+    stem: &str,
+    password: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<Staging, VerifyError> {
+    let chain = crate::delta::resolve_chain(directory, stem).map_err(VerifyError::Failed)?;
+    if !chain.is_delta() {
+        return unpack_single(settings, parent, directory, stem, password, cancel);
+    }
+
+    let base_plain = directory.join(&chain.base);
+    let staging = if base_plain.is_dir() {
+        let staging = Staging::new(parent)
+            .map_err(|error| VerifyError::Unavailable(format!("{}: {error}", parent.display())))?;
+        copy_dir_recursive(&base_plain, &staging.0, cancel)
+            .map_err(|error| VerifyError::Unavailable(format!("copying base: {error}")))?;
+        staging
+    } else {
+        unpack_single(settings, parent, directory, &chain.base, password, cancel)?
+    };
+
+    crate::delta::apply_chain_archives(
+        settings,
+        parent,
+        &chain,
+        &staging.0,
+        password,
+        cancel,
+        &EventSink::noop(),
+    )?;
+    Ok(staging)
+}
+
+fn copy_dir_recursive(source: &Path, target: &Path, cancel: &CancellationToken) -> io::Result<()> {
+    fs::create_dir_all(target)?;
+    for entry in fs::read_dir(source)? {
+        if cancel.is_cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        let entry = entry?;
+        let dest = target.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            copy_dir_recursive(&entry.path(), &dest, cancel)?;
+        } else if kind.is_symlink() {
+            let link = fs::read_link(entry.path())?;
+            verify::make_link(&link.to_string_lossy(), &dest)?;
+        } else {
+            fs::copy(entry.path(), dest)?;
+        }
+    }
+    Ok(())
+}
+
+/// Checks the checksums of a single archive and unpacks it below `parent`.
+pub(crate) fn unpack_single(
     settings: &Settings,
     parent: &Path,
     directory: &Path,
