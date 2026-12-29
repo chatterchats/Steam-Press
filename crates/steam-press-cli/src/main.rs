@@ -257,11 +257,13 @@ pub struct PackArgs {
 #[derive(Debug, clap::Args)]
 pub struct ImportArgs {
     /// Installed game folder in a Steam library (steamapps/common/<game>).
-    pub path: PathBuf,
+    /// Found from the App ID when omitted.
+    pub path: Option<PathBuf>,
     #[arg(long)]
     pub appid: String,
-    #[arg(long, default_value = "public")]
-    pub branch: String,
+    /// Branch it is installed from; read from Steam when omitted.
+    #[arg(long)]
+    pub branch: Option<String>,
     /// Platform of the build; detected from its executables by default.
     #[arg(long, value_enum)]
     pub os: Option<OsArg>,
@@ -363,6 +365,8 @@ pub enum LibraryAction {
     List,
     /// Ask Steam whether the archived games changed.
     Check,
+    /// Show the games installed by Steam, and which are archived.
+    Installed,
     /// Unpack archives aside and compare every file with Steam's manifests.
     /// Also reads the archives of steam-clean-backup.sh.
     Verify {

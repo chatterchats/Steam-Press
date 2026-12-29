@@ -8,6 +8,11 @@ All notable changes are documented here. The format follows
 
 ### Added
 
+- "Installed games" page, and `steam-press library installed`: the games in the
+  Steam libraries, and which are archived. One click backs up a game, or every
+  build without an archive, from the installed files.
+- `import` finds the game from `--appid` alone, checks the free space, and accepts
+  games whose update did not start yet.
 - Every file is checked against the size and SHA-1 in Steam's depot manifests
   before it is archived. Missing, modified or unexpected files, depots of
   another build and executables of another platform stop the job. The manifests
@@ -57,6 +62,8 @@ All notable changes are documented here. The format follows
 
 ### Fixed
 
+- Cancelling a job deletes its unfinished archive, and never one made with the
+  other archiver.
 - The download engine chosen in Settings is saved.
 - Keeping the prepared folder works when the output is on another drive.
 - Games whose builds are missing from the public metadata service are looked up

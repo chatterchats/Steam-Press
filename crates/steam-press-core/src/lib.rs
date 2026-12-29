@@ -18,6 +18,7 @@ pub mod downloader;
 pub mod events;
 pub mod import;
 pub mod ini;
+pub mod installed;
 pub mod library;
 pub mod naming;
 pub mod pack;

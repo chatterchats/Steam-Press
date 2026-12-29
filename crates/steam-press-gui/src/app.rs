@@ -22,8 +22,10 @@ use steam_press_core::downloader::qr_login::{self, QrCode};
 use steam_press_core::downloader::steamcmd::Lookup;
 use steam_press_core::downloader::{normalize_steam_guard_code, Credentials, DownloaderKind};
 use steam_press_core::events::{CancellationToken, EventSink, FinishStatus, PackEvent, Stage};
+use steam_press_core::import::{self, ImportOptions};
+use steam_press_core::installed::{self, ArchiveState, InstalledGame};
 use steam_press_core::library::{self, ArchiveStatus, GameKey, LibraryGame};
-use steam_press_core::pack::{PackOptions, Packer};
+use steam_press_core::pack::{PackOptions, PackStatus, Packer};
 use steam_press_core::platform::Platform;
 use steam_press_core::queue::{GameJob, WorkshopJob};
 use steam_press_core::restore::{self, Restored, SteamLibrary};
@@ -35,6 +37,7 @@ type CancelHook = Box<dyn Fn() + Send + Sync>;
 type SharedHook = Arc<Mutex<Option<CancelHook>>>;
 
 mod icons {
+    pub const DRIVE: &str = "\u{e0ed}";
     pub const LIBRARY: &str = "\u{e100}";
     pub const WORKSHOP: &str = "\u{e0ec}";
     pub const DEPOTS: &str = "\u{e0ad}";
@@ -67,6 +70,7 @@ mod icons {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Library,
+    Installed,
     Pack,
     Workshop,
     History,
@@ -341,6 +345,10 @@ pub struct SteamPressApp {
     library_filter: String,
     library_check: Option<LibraryCheck>,
     archive_check: Option<ArchiveCheck>,
+    installed: Vec<InstalledGame>,
+    /// Backups of installed games started here, by App ID.
+    installed_status: HashMap<String, EntryStatus>,
+    installed_filter: String,
     restore: Option<RestoreDialog>,
     /// What went wrong since the start, even when no result could be saved.
     archive_errors: HashMap<ArchiveKey, String>,
@@ -381,6 +389,65 @@ pub struct SteamPressApp {
     close_dialog: bool,
     receiver: Option<Receiver<WorkerEvent>>,
     cancel_hook: Option<SharedHook>,
+}
+
+/// Prefix of the jobs that back up an installed game, followed by its App ID.
+const BACKUP_JOB: &str = "installed:";
+
+/// Backs up one installed game, and always reports how it ended.
+fn back_up(options: &ImportOptions, sender: &mpsc::Sender<WorkerEvent>) {
+    let job = format!("{BACKUP_JOB}{}", options.appid);
+    let (events, name) = (sender.clone(), job.clone());
+    // The import names its events after the archive, which is not known here.
+    let sink = EventSink::new(move |event| {
+        let job = name.clone();
+        let event = match event {
+            PackEvent::Stage { stage, message, .. } => PackEvent::Stage {
+                job,
+                stage,
+                message,
+            },
+            PackEvent::Progress {
+                percent, message, ..
+            } => PackEvent::Progress {
+                job,
+                percent,
+                message,
+            },
+            // Sent below, for every outcome.
+            PackEvent::Finished { .. } => return,
+            log => log,
+        };
+        let _ = events.send(WorkerEvent::Event(event));
+    });
+    sink.emit(PackEvent::Stage {
+        job: String::new(),
+        stage: Stage::Preflight,
+        message: "Reading the installed game".to_string(),
+    });
+    let result = import::import_local(options, sink);
+    let (status, outcome, output) = match result {
+        _ if options.cancel.is_cancelled() => {
+            (FinishStatus::Cancelled, "Cancelled".to_string(), None)
+        }
+        Ok(done) if matches!(done.status, PackStatus::Skipped) => (
+            FinishStatus::Skipped,
+            "Archive already exists".to_string(),
+            done.output,
+        ),
+        Ok(done) => (
+            FinishStatus::Completed,
+            format!("{} official files archived", done.verified_files),
+            done.output,
+        ),
+        Err(error) => (FinishStatus::Failed, error.to_string(), None),
+    };
+    let _ = sender.send(WorkerEvent::Event(PackEvent::Finished {
+        job,
+        status,
+        outcome,
+        output,
+    }));
 }
 
 impl RestoreDialog {
@@ -517,6 +584,9 @@ impl SteamPressApp {
             library_filter: String::new(),
             library_check: None,
             archive_check: None,
+            installed: Vec::new(),
+            installed_status: HashMap::new(),
+            installed_filter: String::new(),
             restore: None,
             archive_errors: HashMap::new(),
             archive_password: String::new(),
@@ -1179,6 +1249,53 @@ impl SteamPressApp {
         context.request_repaint();
     }
 
+    fn reload_installed(&mut self) {
+        self.installed = installed::list(&self.paths, &self.settings, &restore::steam_libraries());
+    }
+
+    /// Archives games from the files Steam installed. Needs no account.
+    fn start_backups(&mut self, games: Vec<InstalledGame>, context: &egui::Context) {
+        if self.running || games.is_empty() {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        let cancel = CancellationToken::new();
+        let hook_token = cancel.clone();
+        let hook: SharedHook = Arc::new(Mutex::new(Some(Box::new(move || hook_token.cancel()))));
+        self.cancel_requested.store(false, Ordering::SeqCst);
+        self.installed_status = games
+            .iter()
+            .map(|game| (game.appid.clone(), EntryStatus::Ready))
+            .collect();
+        let (settings, paths) = (self.settings.clone(), self.paths.clone());
+        let depot_names = self.depot_names.clone();
+        let count = games.len();
+        std::thread::spawn(move || {
+            for game in games {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let options = ImportOptions {
+                    settings: settings.clone(),
+                    paths: paths.clone(),
+                    source: game.folder,
+                    appid: game.appid.clone(),
+                    branch: game.branch,
+                    platform: None,
+                    name: None,
+                    fresh: true,
+                    depotcaches: Vec::new(),
+                    depot_names: depot_names.clone(),
+                    cancel: cancel.clone(),
+                };
+                back_up(&options, &sender);
+            }
+            let _ = sender.send(WorkerEvent::Done);
+        });
+        self.begin_run(receiver, hook, count, false);
+        context.request_repaint();
+    }
+
     fn start_workshop(&mut self, context: &egui::Context) {
         let jobs = self.workshop_queue.jobs();
         self.start_workshop_jobs(jobs, context, true);
@@ -1307,6 +1424,8 @@ impl SteamPressApp {
             if self.cancel_requested.load(Ordering::SeqCst) {
                 self.game_queue.cancel_unfinished();
                 self.workshop_queue.cancel_unfinished();
+                self.installed_status
+                    .retain(|_, status| !matches!(status, EntryStatus::Ready));
                 self.stage = "Cancelled".to_string();
                 self.push_log(LogLevel::Warning, "Queue cancelled.");
             } else {
@@ -1326,6 +1445,10 @@ impl SteamPressApp {
             } => {
                 self.stage = message.clone();
                 self.progress = progress_for(stage);
+                if let Some(appid) = job.strip_prefix(BACKUP_JOB) {
+                    self.installed_status
+                        .insert(appid.to_string(), EntryStatus::Running);
+                }
                 if matches!(stage, Stage::Preflight | Stage::Download) {
                     self.game_queue
                         .set_status(|entry| entry.encode() == job, EntryStatus::Running);
@@ -1355,6 +1478,14 @@ impl SteamPressApp {
                     FinishStatus::Cancelled => EntryStatus::Cancelled,
                     FinishStatus::Failed => EntryStatus::Failed(outcome.clone()),
                 };
+                let backed_up = job.strip_prefix(BACKUP_JOB).map(|appid| {
+                    self.installed_status
+                        .insert(appid.to_string(), entry_status.clone());
+                    self.installed
+                        .iter()
+                        .find(|game| game.appid == appid)
+                        .map_or_else(|| appid.to_string(), |game| game.name.clone())
+                });
                 self.game_queue
                     .set_status(|entry| entry.encode() == job, entry_status.clone());
                 self.workshop_queue
@@ -1390,6 +1521,7 @@ impl SteamPressApp {
                 self.record_history(
                     game.clone(),
                     workshop.clone(),
+                    backed_up.clone(),
                     status_key,
                     &outcome,
                     output.clone(),
@@ -1402,6 +1534,9 @@ impl SteamPressApp {
                 self.push_log(level, text);
                 if matches!(status, FinishStatus::Completed | FinishStatus::Skipped) {
                     self.reload_library();
+                    if backed_up.is_some() {
+                        self.reload_installed();
+                    }
                 }
                 if guard_failure && (game.is_some() || workshop.is_some()) {
                     self.guard_retry = Some(GuardRetry {
@@ -1431,11 +1566,13 @@ impl SteamPressApp {
         &mut self,
         game: Option<GameJob>,
         workshop: Option<WorkshopJob>,
+        installed: Option<String>,
         status: &str,
         outcome: &str,
         output: Option<PathBuf>,
     ) {
         let mut entry = HistoryEntry::new(game, workshop, status, outcome, output);
+        entry.installed = installed;
         entry.log = self
             .log
             .iter()
@@ -1894,6 +2031,12 @@ impl SteamPressApp {
                         library_hint.as_str(),
                     ),
                     (
+                        Tab::Installed,
+                        icons::DRIVE,
+                        "Installed games",
+                        "Back up from Steam",
+                    ),
+                    (
                         Tab::Pack,
                         icons::PACKAGE,
                         "Pack games",
@@ -1924,6 +2067,9 @@ impl SteamPressApp {
                         if tab == Tab::Library {
                             // Archives may have been moved or deleted meanwhile.
                             self.reload_library();
+                        }
+                        if tab == Tab::Installed {
+                            self.reload_installed();
                         }
                     }
                     ui.add_space(3.0);
@@ -2498,6 +2644,172 @@ impl SteamPressApp {
         None
     }
 
+    fn installed_page(
+        &mut self,
+        ui: &mut egui::Ui,
+        palette: &Palette,
+        context: &egui::Context,
+    ) -> Option<UiAction> {
+        let mut start = Vec::new();
+        let mut refresh = false;
+        let waiting: Vec<InstalledGame> = self
+            .installed
+            .iter()
+            .filter(|game| game.archive.needs_backup() && game.blocked.is_none())
+            .cloned()
+            .collect();
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(page_title(palette, "Installed games"));
+                ui.label(
+                    egui::RichText::new(
+                        "Archive what Steam installed, without downloading it again.",
+                    )
+                    .size(12.5)
+                    .color(palette.muted),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // Cancelling stays in the activity panel: here, a second click could
+                // land on this button once the job has stopped.
+                if !self.running && !waiting.is_empty() {
+                    let size = waiting.iter().map(|game| game.size).sum();
+                    let label = format!("Back up all ({})", waiting.len());
+                    if primary_button(ui, palette, icons::SAVE, &label, true)
+                        .on_hover_text(format!(
+                            "Every build without an archive: {} before compression",
+                            file_size(size)
+                        ))
+                        .clicked()
+                    {
+                        start.clone_from(&waiting);
+                    }
+                }
+                if secondary_button(ui, palette, icons::REFRESH, "Refresh").clicked() {
+                    refresh = true;
+                }
+            });
+        });
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.label(icon_text(icons::SEARCH, 12.0, palette.muted));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.installed_filter)
+                    .hint_text("Filter by name or App ID")
+                    .desired_width(240.0),
+            );
+        });
+        ui.add_space(12.0);
+
+        let filter = self.installed_filter.trim().to_lowercase();
+        let mut shown = 0;
+        for game in &self.installed {
+            if !game.name.to_lowercase().contains(&filter) && !game.appid.contains(&filter) {
+                continue;
+            }
+            shown += 1;
+            let status = self.installed_status.get(&game.appid);
+            card(ui, palette, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(&game.name)
+                            .size(14.0)
+                            .strong()
+                            .color(palette.text),
+                    );
+                    badge(ui, palette, &game.appid);
+                    if !game.branch.eq_ignore_ascii_case("public") {
+                        badge(ui, palette, &game.branch);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let busy =
+                            matches!(status, Some(EntryStatus::Running | EntryStatus::Ready))
+                                && self.running;
+                        if busy {
+                            ui.label(
+                                egui::RichText::new(if status == Some(&EntryStatus::Running) {
+                                    "Backing up"
+                                } else {
+                                    "Waiting"
+                                })
+                                .size(11.5)
+                                .color(palette.accent),
+                            );
+                        } else if game.archive != ArchiveState::Archived
+                            && game.blocked.is_none()
+                            && !self.running
+                        {
+                            let clicked = if game.archive.needs_backup() {
+                                primary_button(ui, palette, icons::SAVE, "Back up", true)
+                            } else {
+                                secondary_button(ui, palette, icons::SAVE, "Back up")
+                            }
+                            .clicked();
+                            if clicked {
+                                start = vec![game.clone()];
+                            }
+                        }
+                        if secondary_button(ui, palette, icons::FOLDER, "Open").clicked() {
+                            let _ = tooling::open_folder(&game.folder);
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let cell =
+                        |text: String, color| egui::RichText::new(text).size(11.5).color(color);
+                    ui.label(cell(format!("Build {}", game.build_id), palette.muted));
+                    ui.label(cell(file_size(game.size), palette.muted));
+                    let color = match game.archive {
+                        ArchiveState::Archived => palette.success,
+                        ArchiveState::Missing | ArchiveState::Older(_) => palette.warning,
+                        ArchiveState::OtherFiles | ArchiveState::Newer(_) => palette.muted,
+                    };
+                    ui.label(cell(game.archive.describe(), color));
+                    if game.update_pending {
+                        ui.label(cell("Update pending in Steam".to_string(), palette.muted))
+                            .on_hover_text(
+                                "The installed build can be backed up until Steam updates it.",
+                            );
+                    }
+                });
+                let problem = match (&game.blocked, status) {
+                    (Some(blocked), _) => Some(blocked),
+                    (None, Some(EntryStatus::Failed(error))) => Some(error),
+                    _ => None,
+                };
+                if let Some(problem) = problem {
+                    ui.label(
+                        egui::RichText::new(problem)
+                            .size(10.5)
+                            .color(palette.danger),
+                    );
+                }
+            });
+            ui.add_space(8.0);
+        }
+        if shown == 0 {
+            card(ui, palette, |ui| {
+                if self.installed.is_empty() {
+                    empty_state(
+                        ui,
+                        palette,
+                        "No installed games",
+                        "Games of the Steam libraries of this computer appear here.",
+                    );
+                } else {
+                    empty_state(ui, palette, "No match", "No installed game has this name.");
+                }
+            });
+        }
+
+        if refresh {
+            self.reload_installed();
+        }
+        self.start_backups(start, context);
+        None
+    }
+
     fn pack_page(&mut self, ui: &mut egui::Ui, palette: &Palette) -> Option<UiAction> {
         let mut action = None;
 
@@ -2990,7 +3302,9 @@ impl SteamPressApp {
                             }
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if secondary_button(ui, palette, icons::REFRESH, "Retry").clicked() {
+                            if (entry.game.is_some() || entry.workshop.is_some())
+                                && secondary_button(ui, palette, icons::REFRESH, "Retry").clicked()
+                            {
                                 if entry.game.is_some() {
                                     retry_game = entry.game.clone();
                                 } else {
@@ -3594,6 +3908,7 @@ impl SteamPressApp {
                         self.feedback(ui, &palette);
                         action = match self.tab {
                             Tab::Library => self.library_page(ui, &palette),
+                            Tab::Installed => self.installed_page(ui, &palette, context),
                             Tab::Pack => self.pack_page(ui, &palette),
                             Tab::Workshop => self.workshop_page(ui, &palette),
                             Tab::History => self.history_page(ui, &palette),
@@ -3613,7 +3928,7 @@ impl SteamPressApp {
                 .collapsible(false)
                 .resizable(false)
                 .show(context, |ui| {
-                    ui.label("A download is running. It will be cancelled.");
+                    ui.label("A job is running. It will be cancelled.");
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if primary_button(ui, &palette, icons::STOP, "Cancel and quit", true)
@@ -4504,6 +4819,47 @@ mod tests {
     }
 
     #[test]
+    fn backups_of_installed_games_always_report_how_they_ended() {
+        let mut app = test_app("installed");
+        let game = InstalledGame {
+            appid: "10".to_string(),
+            name: "Game".to_string(),
+            branch: "public".to_string(),
+            build_id: "1".to_string(),
+            folder: app.paths.work_dir.join("missing"),
+            size: 1,
+            archive: ArchiveState::Missing,
+            update_pending: true,
+            blocked: None,
+        };
+        app.installed = vec![game];
+        app.tab = Tab::Installed;
+        let context = egui::Context::default();
+        let _ = context.run(egui::RawInput::default(), |context| app.draw(context));
+
+        for (status, outcome) in [
+            (FinishStatus::Failed, "modified"),
+            (FinishStatus::Cancelled, "Cancelled"),
+        ] {
+            app.handle_event(PackEvent::Stage {
+                job: format!("{BACKUP_JOB}10"),
+                stage: Stage::Verify,
+                message: "Copying".to_string(),
+            });
+            assert_eq!(app.installed_status["10"], EntryStatus::Running);
+            app.handle_event(PackEvent::Finished {
+                job: format!("{BACKUP_JOB}10"),
+                status,
+                outcome: outcome.to_string(),
+                output: None,
+            });
+            assert_ne!(app.installed_status["10"], EntryStatus::Running);
+            assert_eq!(app.history[0].label(), "Game · installed copy");
+        }
+        let _ = context.run(egui::RawInput::default(), |context| app.draw(context));
+    }
+
+    #[test]
     fn every_tab_renders_headlessly() {
         let mut app = test_app("headless");
         app.game_queue
@@ -4512,6 +4868,7 @@ mod tests {
         let context = egui::Context::default();
         for tab in [
             Tab::Library,
+            Tab::Installed,
             Tab::Pack,
             Tab::Workshop,
             Tab::History,

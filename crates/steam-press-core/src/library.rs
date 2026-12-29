@@ -299,7 +299,7 @@ fn game_status(record: &Record, platform: Platform, check: Option<&Check>) -> Ar
 }
 
 /// Every archive still on disk.
-fn archives(paths: &Paths, output_dir: &Path) -> BTreeMap<GameKey, Vec<Record>> {
+pub(crate) fn archives(paths: &Paths, output_dir: &Path) -> BTreeMap<GameKey, Vec<Record>> {
     let mut groups: BTreeMap<GameKey, Vec<Record>> = BTreeMap::new();
     for entry in fs::read_dir(paths.releases_dir())
         .into_iter()
