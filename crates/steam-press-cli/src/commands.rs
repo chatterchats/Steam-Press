@@ -1,7 +1,7 @@
 use crate::support;
 use crate::{
-    Cli, Command, DepotsAction, DiffArgs, ImportArgs, InfoArgs, LibraryAction, LoginArgs, PackArgs,
-    QueueAction, RestoreArgs, SearchArgs, TemplateAction, WorkshopAction,
+    Cli, Command, DeltaAction, DepotsAction, DiffArgs, ImportArgs, InfoArgs, LibraryAction,
+    LoginArgs, PackArgs, QueueAction, RestoreArgs, SearchArgs, TemplateAction, WorkshopAction,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -10,6 +10,7 @@ use steam_press_core::archive;
 use steam_press_core::compressor::Compressor;
 use steam_press_core::config;
 use steam_press_core::credentials::CredentialStore;
+use steam_press_core::delta;
 use steam_press_core::depots::DepotNames;
 use steam_press_core::diff;
 use steam_press_core::downloader::steamcmd::Lookup;
@@ -234,6 +235,7 @@ pub fn dispatch(cli: Cli) -> Result<ExitCode, String> {
         Command::Restore(args) => restore_game(&cli, args),
         Command::Library { action } => library(&cli, action),
         Command::Diff(args) => diff(&cli, args),
+        Command::Delta { action } => delta_command(&cli, action),
         Command::Workshop { action } => workshop(&cli, action),
         Command::Depots { action } => depots(&cli, action),
         Command::Template { action } => template_command(&cli, action),
@@ -261,6 +263,7 @@ fn doctor(cli: &Cli) -> Result<ExitCode, String> {
         downloader::depotdownloader::DepotDownloader::from_settings(&settings).check();
     let sevenzip = archive::compressor_binary(Compressor::SevenZip, &settings).ok();
     let rar = archive::compressor_binary(Compressor::Rar, &settings).ok();
+    let xdelta = delta::xdelta_binary(&settings).ok();
     let names = support::depot_names(&paths);
     let sevenzip_version = sevenzip
         .as_deref()
@@ -268,6 +271,7 @@ fn doctor(cli: &Cli) -> Result<ExitCode, String> {
     let rar_version = rar
         .as_deref()
         .and_then(|path| tooling::probe_version(path, &["-?"]));
+    let xdelta_version = xdelta.as_deref().and_then(delta::xdelta_version);
     let depotdownloader_version = depotdownloader
         .path
         .as_deref()
@@ -317,11 +321,18 @@ fn doctor(cli: &Cli) -> Result<ExitCode, String> {
             ),
         }
     }
-    for (label, path, key) in [("7-Zip", sevenzip, "sevenzippath"), ("RAR", rar, "rarpath")] {
+    for (label, path, key) in [
+        ("7-Zip", sevenzip, "sevenzippath"),
+        ("RAR", rar, "rarpath"),
+        ("XDelta3", xdelta, "xdeltapath"),
+    ] {
         match path {
             Some(path) => println!("{label:<14}: {}", path.display()),
             None => println!("{label:<14}: not found (install it or set {key} in settings)"),
         }
+    }
+    if let Some(version) = &xdelta_version {
+        println!("  XDelta3 version: {version}");
     }
     if let Some(version) = &sevenzip_version {
         println!(
@@ -711,6 +722,9 @@ fn pack(cli: &Cli, args: &PackArgs) -> Result<ExitCode, String> {
     if args.no_dlc {
         settings.include_dlc = false;
     }
+    if args.delta {
+        settings.use_delta = true;
+    }
 
     let credentials = support::credentials(&paths, &settings, args.anonymous)?;
     let depot_names = support::depot_names(&paths);
@@ -837,6 +851,9 @@ fn import(cli: &Cli, args: &ImportArgs) -> Result<ExitCode, String> {
     if skip {
         settings.skip_compression = true;
     }
+    if args.delta {
+        settings.use_delta = true;
+    }
     let sink = if cli.json {
         steam_press_core::events::EventSink::noop()
     } else {
@@ -907,6 +924,8 @@ fn library_json(games: &[LibraryGame]) -> serde_json::Value {
                         "size": system.size,
                         "status": system.status.key(),
                         "fromScript": system.from_script,
+                        "deltaChainLen": system.delta_chain_len,
+                        "baseBuildId": system.base_build_id,
                         "verifiedAt": system.verification.as_ref().map(|known| known.verified_at),
                         "verificationError": system
                             .verification
@@ -983,7 +1002,29 @@ fn restore_game(cli: &Cli, args: &RestoreArgs) -> Result<ExitCode, String> {
                 format!("choose the system with --os: {}", systems.join(", "))
             })?;
         platform = Some(system.platform);
-        (system.directory.clone(), system.archive.clone())
+        if let Some(wanted_build) = &args.build {
+            let builds = delta::discover_builds(
+                &paths,
+                &system.directory,
+                Some(&game.appid),
+                Some(system.platform),
+                Some(&game.branch),
+            );
+            let matched = builds
+                .into_iter()
+                .find(|build| build.build_id == *wanted_build)
+                .ok_or_else(|| {
+                    format!(
+                        "build {wanted_build} not found for {} ({}, {})",
+                        game.name,
+                        system.platform.label(),
+                        game.branch
+                    )
+                })?;
+            (matched.directory, matched.stem)
+        } else {
+            (system.directory.clone(), system.archive.clone())
+        }
     };
     let library = match &args.library {
         Some(path) => SteamLibrary::open(path)?,
@@ -1219,8 +1260,21 @@ fn library(cli: &Cli, action: &LibraryAction) -> Result<ExitCode, String> {
         };
         println!("{} ({}, {}{latest})", game.name, game.appid, game.branch);
         for system in &game.systems {
+            let delta_note = if system.delta_chain_len > 0 {
+                let hops = if system.delta_chain_len == 1 {
+                    "1 patch".to_string()
+                } else {
+                    format!("{} patches", system.delta_chain_len)
+                };
+                match &system.base_build_id {
+                    Some(base) => format!(" [xdelta: {hops} from {base}]"),
+                    None => format!(" [xdelta: {hops}]"),
+                }
+            } else {
+                String::new()
+            };
             println!(
-                "  {:<12} build {:<10} {}{}{}",
+                "  {:<12} build {:<10} {}{}{}{}",
                 system.platform.label(),
                 if system.build_id.is_empty() {
                     "unknown"
@@ -1228,6 +1282,7 @@ fn library(cli: &Cli, action: &LibraryAction) -> Result<ExitCode, String> {
                     &system.build_id
                 },
                 system.status.label(),
+                delta_note,
                 match &system.verification {
                     Some(known) => {
                         let result = if known.result.is_ok() {
@@ -1277,6 +1332,58 @@ fn diff(cli: &Cli, args: &DiffArgs) -> Result<ExitCode, String> {
             steam_press_core::naming::sanitize_game_name(&new)
         )
     });
+    if args.xdelta {
+        let delta_stem = if delta::is_delta_stem(&stem) {
+            stem
+        } else {
+            format!("{stem}.xdelta")
+        };
+        let output_dir = settings.output_dir(&paths);
+        let cancel = steam_press_core::events::CancellationToken::new();
+        let sink = if cli.json {
+            steam_press_core::events::EventSink::noop()
+        } else {
+            support::event_sink(cli.verbose)
+        };
+        let created = delta::create_delta(
+            &settings,
+            &paths,
+            &args.old,
+            &args.new,
+            &output_dir,
+            &delta_stem,
+            &delta::DeltaMetadata::default(),
+            &cancel,
+            &sink,
+        )
+        .map_err(|error| error.to_string())?;
+        if cli.json {
+            print_json(serde_json::json!({
+                "ok": true,
+                "stem": created.stem,
+                "output": created.output.display().to_string(),
+                "sidecar": created.sidecar.display().to_string(),
+                "deltaFiles": created.delta_files,
+                "addedFiles": created.added_files,
+                "replacedFiles": created.replaced_files,
+                "removedFiles": created.removed_files,
+                "unchangedFiles": created.unchanged_files,
+            }))?;
+        } else {
+            println!(
+                "{} xdelta, {} added, {} replaced, {} removed, {} unchanged",
+                created.delta_files,
+                created.added_files,
+                created.replaced_files,
+                created.removed_files,
+                created.unchanged_files
+            );
+            println!("Patch  : {}", created.output.display());
+            println!("Sidecar: {}", created.sidecar.display());
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
     let (report, report_path, output) = if args.archive {
         let archive = diff::create_update_archive(
             &settings,
@@ -1323,6 +1430,358 @@ fn diff(cli: &Cli, args: &DiffArgs) -> Result<ExitCode, String> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.2} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn resolve_delta_directory(
+    paths: &config::Paths,
+    settings: &config::Settings,
+    target: &str,
+    branch: Option<&str>,
+) -> Result<(PathBuf, Option<String>), String> {
+    let as_path = Path::new(target);
+    if as_path.is_dir() {
+        let abs = std::path::absolute(as_path).map_err(|error| error.to_string())?;
+        return Ok((abs, None));
+    }
+    let games = library::load(paths, settings);
+    if let Some(game) = games
+        .iter()
+        .find(|game| game.appid == target && branch.is_none_or(|b| game.branch == b))
+    {
+        if let Some(system) = game.systems.first() {
+            return Ok((system.directory.clone(), Some(game.appid.clone())));
+        }
+    }
+    // Fall back to scanning `<output_dir>/*-<appid>` for folders not yet in `releases/`.
+    let output_dir = settings.output_dir(paths);
+    let suffix = format!("-{target}");
+    if let Ok(entries) = std::fs::read_dir(&output_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && entry.file_name().to_string_lossy().ends_with(&suffix) {
+                return Ok((path, Some(target.to_string())));
+            }
+        }
+    }
+    Err(format!(
+        "no game directory or archived app found for {target:?}"
+    ))
+}
+
+fn delta_command(cli: &Cli, action: &DeltaAction) -> Result<ExitCode, String> {
+    let (paths, mut settings) = support::load_settings(cli)?;
+    let cancel = steam_press_core::events::CancellationToken::new();
+    let sink = if cli.json {
+        steam_press_core::events::EventSink::noop()
+    } else {
+        support::event_sink(cli.verbose)
+    };
+
+    match action {
+        DeltaAction::Create {
+            old,
+            new,
+            stem,
+            compressor,
+            no_compress,
+        } => {
+            let (comp, skip) = resolve_compressor(compressor, *no_compress)?;
+            settings.compressor = comp;
+            if skip {
+                settings.skip_compression = true;
+            }
+            let stem = stem.clone().unwrap_or_else(|| {
+                let old_name = old
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "old".to_string());
+                let new_name = new
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "new".to_string());
+                format!(
+                    "{}-to-{}.xdelta",
+                    steam_press_core::naming::sanitize_game_name(&old_name),
+                    steam_press_core::naming::sanitize_game_name(&new_name)
+                )
+            });
+            let stem = if delta::is_delta_stem(&stem) {
+                stem
+            } else {
+                format!("{stem}.xdelta")
+            };
+            let output_dir = settings.output_dir(&paths);
+            let created = delta::create_delta(
+                &settings,
+                &paths,
+                old,
+                new,
+                &output_dir,
+                &stem,
+                &delta::DeltaMetadata::default(),
+                &cancel,
+                &sink,
+            )
+            .map_err(|error| error.to_string())?;
+            if cli.json {
+                print_json(serde_json::json!({
+                    "ok": true,
+                    "stem": created.stem,
+                    "output": created.output.display().to_string(),
+                    "sidecar": created.sidecar.display().to_string(),
+                    "deltaFiles": created.delta_files,
+                    "addedFiles": created.added_files,
+                    "replacedFiles": created.replaced_files,
+                    "removedFiles": created.removed_files,
+                    "unchangedFiles": created.unchanged_files,
+                }))?;
+            } else {
+                println!(
+                    "{} xdelta, {} added, {} replaced, {} removed, {} unchanged",
+                    created.delta_files,
+                    created.added_files,
+                    created.replaced_files,
+                    created.removed_files,
+                    created.unchanged_files
+                );
+                println!("Patch  : {}", created.output.display());
+                println!("Sidecar: {}", created.sidecar.display());
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        DeltaAction::Apply {
+            base,
+            patches,
+            into,
+            password,
+            verify,
+        } => {
+            let report = delta::apply_patch_sequence(
+                &settings,
+                &paths,
+                base,
+                patches,
+                into,
+                password.as_deref(),
+                *verify,
+                &cancel,
+                &sink,
+            )
+            .map_err(|error| error.to_string())?;
+            if cli.json {
+                print_json(serde_json::json!({
+                    "ok": true,
+                    "report": report,
+                }))?;
+            } else {
+                println!(
+                    "Applied {} patch(es) into {}: {} deltas, {} added, {} replaced, {} removed",
+                    report.patches_applied,
+                    report.output.display(),
+                    report.applied_deltas,
+                    report.added_files,
+                    report.replaced_files,
+                    report.removed_files
+                );
+                if let Some(files) = report.verified_files {
+                    println!("Verified {files} files against Steam depot manifests.");
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        DeltaAction::Chain {
+            target,
+            base,
+            os,
+            branch,
+            password,
+            prune,
+        } => {
+            let (directory, appid) =
+                resolve_delta_directory(&paths, &settings, target, branch.as_deref())?;
+            let report = delta::convert_chain(
+                &delta::ConvertChainOptions {
+                    settings: &settings,
+                    paths: &paths,
+                    directory: &directory,
+                    appid: appid.as_deref(),
+                    platform: os.map(Platform::from),
+                    branch: branch.as_deref(),
+                    base_build: base.as_deref(),
+                    password: password.as_deref(),
+                    prune: *prune,
+                },
+                &cancel,
+                &sink,
+            )
+            .map_err(|error| error.to_string())?;
+            if cli.json {
+                print_json(serde_json::json!({
+                    "ok": true,
+                    "report": report,
+                }))?;
+            } else {
+                println!("Base build {} ({})", report.base_build, report.base_archive);
+                if report.steps.is_empty() {
+                    println!(
+                        "No newer builds to convert after build {}.",
+                        report.base_build
+                    );
+                }
+                for step in &report.steps {
+                    if step.skipped {
+                        let note = if step.pruned { ", original pruned" } else { "" };
+                        println!(
+                            "  {} -> {}: already an XDelta patch ({}){}",
+                            step.from_build,
+                            step.to_build,
+                            format_bytes(step.delta_size),
+                            note
+                        );
+                    } else {
+                        let saved = step.old_size.saturating_sub(step.delta_size);
+                        let pct = if step.old_size > 0 {
+                            (saved as f64 / step.old_size as f64) * 100.0
+                        } else {
+                            0.0
+                        };
+                        let flags = if step.pruned {
+                            "verified, pruned"
+                        } else {
+                            "verified, original kept"
+                        };
+                        println!(
+                            "  {} -> {}: {} -> {} (saved {:.1}%) [{}]",
+                            step.from_build,
+                            step.to_build,
+                            format_bytes(step.old_size),
+                            format_bytes(step.delta_size),
+                            pct,
+                            flags
+                        );
+                    }
+                }
+                if report.total_old_bytes > 0 {
+                    let saved = report
+                        .total_old_bytes
+                        .saturating_sub(report.total_delta_bytes);
+                    println!(
+                        "Total: {} -> {} (saved {})",
+                        format_bytes(report.total_old_bytes),
+                        format_bytes(report.total_delta_bytes),
+                        format_bytes(saved)
+                    );
+                    if !*prune {
+                        println!("Run again with --prune to delete the replaced full archives.");
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        DeltaAction::Info { target, os, branch } => {
+            let as_path = Path::new(target);
+            if as_path.is_file() {
+                let (directory, stem) = delta::split_archive_path(as_path)?;
+                let chain = delta::resolve_chain(&directory, &stem)?;
+                if cli.json {
+                    print_json(serde_json::json!({
+                        "ok": true,
+                        "directory": chain.directory.display().to_string(),
+                        "base": chain.base,
+                        "totalSize": chain.total_size(),
+                        "patches": chain.patches.iter().map(|link| serde_json::json!({
+                            "stem": link.stem,
+                            "fromBuild": link.manifest.from_build,
+                            "toBuild": link.manifest.to_build,
+                            "size": archive::output_size(&chain.directory, &link.stem),
+                            "entries": link.manifest.entries.len(),
+                        })).collect::<Vec<_>>(),
+                    }))?;
+                } else {
+                    println!(
+                        "Base: {} ({})",
+                        chain.base,
+                        format_bytes(archive::output_size(&chain.directory, &chain.base))
+                    );
+                    for (index, link) in chain.patches.iter().enumerate() {
+                        println!(
+                            "  [{}] {} -> {} : {} ({})",
+                            index + 1,
+                            link.manifest.from_build,
+                            link.manifest.to_build,
+                            link.stem,
+                            format_bytes(archive::output_size(&chain.directory, &link.stem))
+                        );
+                    }
+                    println!("Total chain size: {}", format_bytes(chain.total_size()));
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+
+            let (directory, appid) =
+                resolve_delta_directory(&paths, &settings, target, branch.as_deref())?;
+            let builds = delta::discover_builds(
+                &paths,
+                &directory,
+                appid.as_deref(),
+                os.map(Platform::from),
+                branch.as_deref(),
+            );
+            if cli.json {
+                print_json(serde_json::json!({
+                    "ok": true,
+                    "directory": directory.display().to_string(),
+                    "builds": builds.iter().map(|build| serde_json::json!({
+                        "buildId": build.build_id,
+                        "stem": build.stem,
+                        "os": build.platform.key(),
+                        "branch": build.branch,
+                        "isDelta": build.is_delta,
+                        "deltaFrom": build.delta_from,
+                        "size": build.size,
+                    })).collect::<Vec<_>>(),
+                }))?;
+            } else {
+                println!("Directory: {}", directory.display());
+                if builds.is_empty() {
+                    println!("No archived builds found.");
+                }
+                for build in &builds {
+                    let kind = match &build.delta_from {
+                        Some(parent) => format!("xdelta from {parent}"),
+                        None if build.is_delta => "xdelta".to_string(),
+                        None => "full".to_string(),
+                    };
+                    println!(
+                        "  build {:<10} {:<10} {:<8} {:>10}  {} ({})",
+                        build.build_id,
+                        build.platform.label(),
+                        build.branch,
+                        format_bytes(build.size),
+                        build.stem,
+                        kind
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
 }
 
 fn workshop(cli: &Cli, action: &WorkshopAction) -> Result<ExitCode, String> {

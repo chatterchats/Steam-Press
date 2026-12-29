@@ -10,6 +10,7 @@ pub mod check;
 pub mod compressor;
 pub mod config;
 pub mod credentials;
+pub mod delta;
 pub mod depot_manifest;
 pub mod depots;
 pub mod diff;

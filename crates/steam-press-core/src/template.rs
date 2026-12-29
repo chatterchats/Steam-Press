@@ -32,6 +32,9 @@ pub struct TemplateData {
     pub filehost: String,
     pub upload_date: String,
     pub depots: Vec<TemplateDepot>,
+    /// Base build ID when this release is an XDelta patch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_from_build: Option<String>,
 }
 
 impl TemplateData {
@@ -137,8 +140,18 @@ pub fn render_builtin_rin(builds: &[TemplateData]) -> String {
         .iter()
         .map(|build| format!("[{}]", build.os))
         .collect();
+    let csf_note = match builds
+        .iter()
+        .find_map(|build| build.delta_from_build.as_deref())
+    {
+        Some(from) if !from.is_empty() => {
+            format!("(Clean Steam Files - XDelta Patch from Build {from})")
+        }
+        Some(_) => "(Clean Steam Files - XDelta Patch)".to_string(),
+        None => "(Clean Steam Files)".to_string(),
+    };
     format!(
-        "[url=][color=white][b]{game} {systems} [Branch: {branch}] (Clean Steam Files)[/b][/color][/url]\n\
+        "[url=][color=white][b]{game} {systems} [Branch: {branch}] {csf_note}[/b][/color][/url]\n\
 [size=85][color=white][b]Version:[/b] [i]{date} [Build {build}][/i][/color][/size]\n\n\
 [spoiler=\"[color=white]Depots & Manifests[/color]\"]{depots}[/spoiler]{gap}\
 [color=white][b]Uploaded version:[/b] [i]{date} [Build {build}][/i][/color]",
@@ -171,6 +184,14 @@ pub fn render_builtin_crew(builds: &[TemplateData]) -> String {
     let host = data.filehost.trim();
     let uploader = data.username.trim();
 
+    let patch_suffix = match builds
+        .iter()
+        .find_map(|build| build.delta_from_build.as_deref())
+    {
+        Some(from) if !from.is_empty() => format!(" (XDelta Patch from Build {from})"),
+        Some(_) => " (XDelta Patch)".to_string(),
+        None => String::new(),
+    };
     // A single build keeps SuperSteamPacker's wording.
     let several = builds.len() > 1;
     let links: Vec<String> = builds
@@ -182,7 +203,7 @@ pub fn render_builtin_crew(builds: &[TemplateData]) -> String {
                 String::new()
             };
             format!(
-                "[url=][color=cyan]{game}{system}[/color] | [color=#FF8000]#UploadDate#[/color][/url] ({host}) [i]< uploaded by {uploader} / pw: {password} >[/i]",
+                "[url=][color=cyan]{game}{system}{patch_suffix}[/color] | [color=#FF8000]#UploadDate#[/color][/url] ({host}) [i]< uploaded by {uploader} / pw: {password} >[/i]",
                 password = "cs.rin.ru",
             )
         })
@@ -311,6 +332,8 @@ pub struct Release<'a> {
     pub known_depots: &'a [String],
     /// Depots in the archive that belong to separate DLC apps, with the app.
     pub dlc_apps: &'a BTreeMap<String, String>,
+    /// Previous archive stem when this build is stored as an XDelta patch.
+    pub delta_from: Option<&'a str>,
 }
 
 /// Adds a build to the release notes, or only renders them again without one,
@@ -341,6 +364,7 @@ pub fn write_info_files(
         packed_at: Utc::now().timestamp(),
         known_depots: release.known_depots.to_vec(),
         dlc_apps: release.dlc_apps.clone(),
+        delta_from: release.delta_from.map(str::to_string),
         from_script: false,
         data: data.clone(),
     }));
@@ -407,6 +431,7 @@ mod tests {
                 depot_name: "Balatro".into(),
                 manifest_id: "4851806656204679952".into(),
             }],
+            delta_from_build: None,
         }
     }
 
@@ -464,6 +489,7 @@ mod tests {
                 archive: &archive,
                 known_depots: &[],
                 dlc_apps: &BTreeMap::new(),
+                delta_from: None,
             };
             let paths = write_info_files(&release, Some(&data), true, template).unwrap();
             assert_eq!(paths.len(), 2);
@@ -514,6 +540,7 @@ mod tests {
             archive: "Balatro.Build.1.Win64.public",
             known_depots: &[],
             dlc_apps: &dlc_apps,
+            delta_from: None,
         };
         let paths =
             write_info_files(&release("Balatro.Build.1.public"), None, false, None).unwrap();

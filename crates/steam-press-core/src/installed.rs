@@ -213,6 +213,7 @@ mod tests {
             packed_at: 0,
             known_depots: Vec::new(),
             dlc_apps: BTreeMap::new(),
+            delta_from: None,
             from_script: false,
             data: TemplateData {
                 build_id: build.into(),

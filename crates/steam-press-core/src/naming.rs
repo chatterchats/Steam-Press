@@ -89,10 +89,68 @@ pub fn output_stem(game_name: &str, build_id: &str, platform: Platform, branch: 
     format!("{game}.{}.{branch}", platform.os_tag())
 }
 
+/// `<Game>.Build.<from>-to-<to>.<OS>.<branch>.xdelta`, a sequential XDelta patch archive.
+pub fn delta_stem(
+    game_name: &str,
+    from_build: &str,
+    to_build: &str,
+    platform: Platform,
+    branch: &str,
+) -> String {
+    let from = if from_build.trim().is_empty() {
+        "Unknown"
+    } else {
+        from_build.trim()
+    };
+    let to = if to_build.trim().is_empty() {
+        "Unknown"
+    } else {
+        to_build.trim()
+    };
+    let branch = if branch.trim().is_empty() {
+        "Public"
+    } else {
+        branch.trim()
+    };
+    format!(
+        "{}.Build.{from}-to-{to}.{}.{branch}.xdelta",
+        sanitize_game_name(game_name),
+        platform.os_tag()
+    )
+}
+
 /// Name shared by the archives of one build for every system.
 pub fn release_stem(game_name: &str, build_id: &str, branch: &str) -> String {
     let (game, branch) = stem_parts(game_name, build_id, branch);
     format!("{game}.{branch}")
+}
+
+/// Name shared by the XDelta release notes of one transition for every system.
+pub fn delta_release_stem(
+    game_name: &str,
+    from_build: &str,
+    to_build: &str,
+    branch: &str,
+) -> String {
+    let from = if from_build.trim().is_empty() {
+        "Unknown"
+    } else {
+        from_build.trim()
+    };
+    let to = if to_build.trim().is_empty() {
+        "Unknown"
+    } else {
+        to_build.trim()
+    };
+    let branch = if branch.trim().is_empty() {
+        "Public"
+    } else {
+        branch.trim()
+    };
+    format!(
+        "{}.Build.{from}-to-{to}.{branch}",
+        sanitize_game_name(game_name)
+    )
 }
 
 fn stem_parts(game_name: &str, build_id: &str, branch: &str) -> (String, String) {

@@ -345,16 +345,43 @@ impl Packer {
             );
         }
 
-        if archive::archive_exists(&output_dir, &stem, self.options.settings.compressor) {
-            let output =
-                archive::archive_path(&output_dir, &stem, self.options.settings.compressor);
+        let existing_delta = self
+            .options
+            .settings
+            .use_delta
+            .then(|| {
+                crate::delta::existing_build(
+                    &self.options.paths,
+                    &output_dir,
+                    &job.appid,
+                    job.platform,
+                    &job.branch,
+                    &preflight.build_id,
+                )
+            })
+            .flatten();
+        if archive::archive_exists(&output_dir, &stem, self.options.settings.compressor)
+            || existing_delta.is_some()
+        {
+            let existing_stem = existing_delta
+                .as_ref()
+                .map(|build| build.stem.clone())
+                .unwrap_or_else(|| stem.clone());
+            let output = archive::archive_path(
+                &output_dir,
+                &existing_stem,
+                self.options.settings.compressor,
+            );
             let release = template::Release {
                 output_dir: &output_dir,
                 records_dir: &self.options.paths.releases_dir(),
                 stem: &naming::release_stem(&preflight.name, &preflight.build_id, &job.branch),
-                archive: &stem,
+                archive: &existing_stem,
                 known_depots: &[],
                 dlc_apps: &BTreeMap::new(),
+                delta_from: existing_delta
+                    .as_ref()
+                    .and_then(|build| build.delta_from.as_deref()),
             };
             let notes = if self.options.dry_run {
                 Ok(Vec::new())
@@ -745,25 +772,70 @@ impl Packer {
                 .collect()
         };
 
-        sink.emit(PackEvent::Stage {
-            job: label.clone(),
-            stage: Stage::Archive,
-            message: "Creating the archive".to_string(),
-        });
+        let delta_parent = if self.options.settings.use_delta {
+            crate::delta::latest_parent_build(
+                &self.options.paths,
+                &output_dir,
+                &job.appid,
+                job.platform,
+                &job.branch,
+                &build_id,
+            )
+        } else {
+            None
+        };
 
-        let output = match compress_directory(
-            &self.options.settings,
-            &output_dir,
-            &stem,
-            &temp,
-            &self.cancel,
-            &sink,
-        ) {
-            Ok(CompressOutcome::Done(path)) => path,
-            Ok(CompressOutcome::Cancelled) => {
-                return self.cancelled(job, stem, started, preflight, &sink);
+        let (final_stem, output, delta_from, delta_from_build) = if let Some(parent) = delta_parent
+        {
+            sink.emit(PackEvent::Stage {
+                job: label.clone(),
+                stage: Stage::Archive,
+                message: format!("Creating XDelta patch from build {}", parent.build_id),
+            });
+            match crate::delta::pack_against_parent(
+                &self.options.settings,
+                &self.options.paths,
+                &output_dir,
+                &temp,
+                &parent,
+                &job.appid,
+                &game_name,
+                job.platform,
+                &job.branch,
+                &build_id,
+                &stem,
+                &self.cancel,
+                &sink,
+            ) {
+                Ok((delta_stem, path)) => {
+                    (delta_stem, path, Some(parent.stem), Some(parent.build_id))
+                }
+                Err(error) if self.cancel.is_cancelled() => {
+                    let _ = error;
+                    return self.cancelled(job, stem, started, preflight, &sink);
+                }
+                Err(error) => return self.failed(job, &stem, started, &sink, error.to_string()),
             }
-            Err(error) => return self.failed(job, &stem, started, &sink, error.to_string()),
+        } else {
+            sink.emit(PackEvent::Stage {
+                job: label.clone(),
+                stage: Stage::Archive,
+                message: "Creating the archive".to_string(),
+            });
+            match compress_directory(
+                &self.options.settings,
+                &output_dir,
+                &stem,
+                &temp,
+                &self.cancel,
+                &sink,
+            ) {
+                Ok(CompressOutcome::Done(path)) => (stem.clone(), path, None, None),
+                Ok(CompressOutcome::Cancelled) => {
+                    return self.cancelled(job, stem, started, preflight, &sink);
+                }
+                Err(error) => return self.failed(job, &stem, started, &sink, error.to_string()),
+            }
         };
 
         sink.emit(PackEvent::Stage {
@@ -795,13 +867,20 @@ impl Packer {
             filehost: self.options.settings.filehost.clone(),
             upload_date: Utc::now().format("%Y-%m-%d").to_string(),
             depots: template_depots.clone(),
+            delta_from_build: delta_from_build.clone(),
         };
 
+        let release_stem = match &delta_from_build {
+            Some(from) => {
+                naming::delta_release_stem(&preflight.name, from, &preflight.build_id, &job.branch)
+            }
+            None => naming::release_stem(&preflight.name, &preflight.build_id, &job.branch),
+        };
         let release = template::Release {
             output_dir: &output_dir,
             records_dir: &self.options.paths.releases_dir(),
-            stem: &naming::release_stem(&preflight.name, &preflight.build_id, &job.branch),
-            archive: &stem,
+            stem: &release_stem,
+            archive: &final_stem,
             known_depots: &preflight
                 .depots
                 .iter()
@@ -814,6 +893,7 @@ impl Packer {
                     dlc.depots.iter().map(owned).collect::<Vec<_>>()
                 })
                 .collect(),
+            delta_from: delta_from.as_deref(),
         };
         let info_files = match template::write_info_files(
             &release,
@@ -836,7 +916,7 @@ impl Packer {
 
         PackOutcome {
             status: PackStatus::Completed,
-            stem,
+            stem: final_stem,
             output: Some(output),
             info_files,
             build_id,
@@ -1033,6 +1113,9 @@ pub(crate) fn compress_directory(
     let new_directory = !output_dir.exists();
     fs::create_dir_all(output_dir)
         .map_err(|error| PipelineError::Io(format!("output directory: {error}")))?;
+    let output_dir_abs = std::path::absolute(output_dir)
+        .map_err(|error| PipelineError::Io(format!("output directory: {error}")))?;
+    let output_dir = output_dir_abs.as_path();
     if settings.skip_compression {
         let target = output_dir.join(stem);
         if target.exists() {

@@ -124,6 +124,7 @@ pub struct Settings {
     pub depotdownloader_path: Option<PathBuf>,
     pub sevenzip_path: Option<PathBuf>,
     pub rar_path: Option<PathBuf>,
+    pub xdelta_path: Option<PathBuf>,
     pub compress_password: String,
     pub template: Option<PathBuf>,
     pub key: String,
@@ -133,6 +134,8 @@ pub struct Settings {
     pub check_library: bool,
     /// Also download the DLC published as separate apps.
     pub include_dlc: bool,
+    /// Store updates as sequential XDelta patches against the latest archived build.
+    pub use_delta: bool,
 }
 
 impl Default for Settings {
@@ -153,6 +156,7 @@ impl Default for Settings {
             depotdownloader_path: None,
             sevenzip_path: None,
             rar_path: None,
+            xdelta_path: None,
             compress_password: "cs.rin.ru".to_string(),
             template: None,
             key: String::new(),
@@ -160,6 +164,7 @@ impl Default for Settings {
             disk_margin_mb: 1024,
             check_library: true,
             include_dlc: true,
+            use_delta: false,
         }
     }
 }
@@ -215,6 +220,7 @@ impl Settings {
         settings.depotdownloader_path = optional_path(&ini, "depotdownloaderpath");
         settings.sevenzip_path = optional_path(&ini, "sevenzippath");
         settings.rar_path = optional_path(&ini, "rarpath");
+        settings.xdelta_path = optional_path(&ini, "xdeltapath");
         settings.template = optional_path(&ini, "template");
         settings.key = text(&ini, "key");
         if ini.get("SSP", "verifyarchives").is_some() {
@@ -225,6 +231,9 @@ impl Settings {
         }
         if ini.get("SSP", "includedlc").is_some() {
             settings.include_dlc = flag(&ini, "includedlc");
+        }
+        if ini.get("SSP", "usedelta").is_some() {
+            settings.use_delta = flag(&ini, "usedelta");
         }
         if let Ok(margin) = text(&ini, "diskmarginmb").parse::<u64>() {
             settings.disk_margin_mb = margin;
@@ -275,6 +284,7 @@ impl Settings {
             "includedlc",
             if self.include_dlc { "1" } else { "0" },
         );
+        ini.set("SSP", "usedelta", if self.use_delta { "1" } else { "0" });
         ini.set("SSP", "diskmarginmb", &self.disk_margin_mb.to_string());
         ini.set("SSP", "key", &self.key);
 
@@ -285,6 +295,7 @@ impl Settings {
             ("depotdownloaderpath", &self.depotdownloader_path),
             ("sevenzippath", &self.sevenzip_path),
             ("rarpath", &self.rar_path),
+            ("xdeltapath", &self.xdelta_path),
             ("template", &self.template),
         ] {
             match value {

@@ -56,6 +56,11 @@ pub enum Command {
     Import(ImportArgs),
     /// Compare two builds and create an update archive.
     Diff(DiffArgs),
+    /// Create, apply, inspect, or convert sequential XDelta3 patch chains.
+    Delta {
+        #[command(subcommand)]
+        action: DeltaAction,
+    },
     /// Download and pack workshop items.
     Workshop {
         #[command(subcommand)]
@@ -252,6 +257,9 @@ pub struct PackArgs {
     /// Steam Guard code from the email or the authenticator app.
     #[arg(long)]
     pub steam_guard_code: Option<String>,
+    /// Store as an XDelta patch against the latest archived build when one exists.
+    #[arg(long)]
+    pub delta: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -278,6 +286,9 @@ pub struct ImportArgs {
     pub no_compress: bool,
     #[arg(long)]
     pub fresh: bool,
+    /// Store as an XDelta patch against the latest archived build when one exists.
+    #[arg(long)]
+    pub delta: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -289,6 +300,9 @@ pub struct RestoreArgs {
     pub os: Option<OsArg>,
     #[arg(long, default_value = "public")]
     pub branch: String,
+    /// Specific build ID to restore from the archive chain (latest by default).
+    #[arg(long, value_name = "BUILD")]
+    pub build: Option<String>,
     /// Steam library to use, when there are several.
     #[arg(long, value_name = "DIR")]
     pub library: Option<PathBuf>,
@@ -312,12 +326,81 @@ pub struct DiffArgs {
     /// Also create an archive containing added and modified files.
     #[arg(long)]
     pub archive: bool,
+    /// Create a per-file XDelta3 patch archive instead of copying full modified files.
+    #[arg(long)]
+    pub xdelta: bool,
     #[arg(long)]
     pub stem: Option<String>,
     #[arg(long)]
     pub compressor: Option<String>,
     #[arg(long)]
     pub no_compress: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DeltaAction {
+    /// Create a per-file XDelta3 patch archive from two build directories.
+    Create {
+        /// Directory containing the old (base) build.
+        old: PathBuf,
+        /// Directory containing the new (target) build.
+        new: PathBuf,
+        /// Output archive stem (without compressor extension).
+        #[arg(long)]
+        stem: Option<String>,
+        #[arg(long)]
+        compressor: Option<String>,
+        #[arg(long)]
+        no_compress: bool,
+    },
+    /// Apply one or more sequential XDelta3 patches onto a base directory or archive.
+    Apply {
+        /// Base build directory or full archive (.7z / .rar).
+        base: PathBuf,
+        /// Patch directories or .xdelta archives to apply in order.
+        #[arg(required = true)]
+        patches: Vec<PathBuf>,
+        /// Destination directory for the reconstructed build.
+        #[arg(long = "into", value_name = "DIR")]
+        into: PathBuf,
+        /// Archive password, when different from settings.
+        #[arg(long)]
+        password: Option<String>,
+        /// Verify the reconstructed files against Steam depot manifests.
+        #[arg(long)]
+        verify: bool,
+    },
+    /// Progressively convert full archives into a sequential XDelta3 chain starting from a base build.
+    Chain {
+        /// App ID of an archived game, or path to a game archive folder.
+        target: String,
+        /// Starting base build ID (defaults to the oldest full archive).
+        #[arg(long, value_name = "BUILD")]
+        base: Option<String>,
+        /// System to convert, when the game has archives for several.
+        #[arg(long, value_enum)]
+        os: Option<OsArg>,
+        /// Branch to convert (defaults to public when using an App ID).
+        #[arg(long)]
+        branch: Option<String>,
+        /// Archive password, when different from settings.
+        #[arg(long)]
+        password: Option<String>,
+        /// Delete each replaced full archive after verifying the delta round-trip.
+        #[arg(long)]
+        prune: bool,
+    },
+    /// Show the archived builds and XDelta patch chain for a game or patch archive.
+    Info {
+        /// App ID, game archive folder, or path to a .xdelta archive.
+        target: String,
+        /// Filter by system.
+        #[arg(long, value_enum)]
+        os: Option<OsArg>,
+        /// Filter by branch.
+        #[arg(long)]
+        branch: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]

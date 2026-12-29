@@ -39,6 +39,9 @@ pub struct Record {
     /// Depots of separate DLC apps, with the app that describes them.
     #[serde(default)]
     pub dlc_apps: BTreeMap<String, String>,
+    /// Previous archive stem when this build is stored as an XDelta patch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_from: Option<String>,
     /// Made by `steam-clean-backup.sh`.
     #[serde(skip)]
     pub from_script: bool,
@@ -125,6 +128,10 @@ pub struct ArchivedSystem {
     pub verification: Option<Verification>,
     /// Neither packed nor verified for a long time.
     pub verification_due: bool,
+    /// Number of sequential XDelta patches above the base archive (`0` for a full archive).
+    pub delta_chain_len: usize,
+    /// Build ID of the base full archive when stored as a delta chain.
+    pub base_build_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -318,6 +325,11 @@ pub(crate) fn archives(paths: &Paths, output_dir: &Path) -> BTreeMap<GameKey, Ve
         let key = (record.data.app_id.clone(), record.data.branch.clone());
         groups.entry(key).or_default().push(record);
     }
+
+    for record in crate::delta::delta_archives(output_dir, &groups) {
+        let key = (record.data.app_id.clone(), record.data.branch.clone());
+        groups.entry(key).or_default().push(record);
+    }
     groups
 }
 
@@ -358,6 +370,18 @@ pub fn load(paths: &Paths, settings: &Settings) -> Vec<LibraryGame> {
                         .filter(|known| known.is_about(&directory, &record.archive))
                         .cloned();
                     let checked_at = verification.as_ref().map_or(0, |known| known.verified_at);
+                    let (delta_chain_len, base_build_id) =
+                        match crate::delta::resolve_chain(&directory, &record.archive) {
+                            Ok(chain) if chain.is_delta() => {
+                                let base_build = chain
+                                    .patches
+                                    .first()
+                                    .map(|link| link.manifest.from_build.clone())
+                                    .filter(|id| !id.is_empty());
+                                (chain.patches.len(), base_build)
+                            }
+                            _ => (0, None),
+                        };
                     Some(ArchivedSystem {
                         verification_due: now - checked_at.max(record.packed_at) >= VERIFY_AFTER,
                         verification,
@@ -368,6 +392,8 @@ pub fn load(paths: &Paths, settings: &Settings) -> Vec<LibraryGame> {
                         build_id: record.data.build_id.clone(),
                         status: status(record, *platform, check),
                         from_script: record.from_script,
+                        delta_chain_len,
+                        base_build_id,
                     })
                 })
                 .collect();
@@ -485,6 +511,7 @@ mod tests {
             packed_at,
             known_depots: vec!["11".into(), "12".into()],
             dlc_apps: BTreeMap::new(),
+            delta_from: None,
             from_script: false,
             data: TemplateData {
                 game_name: "Game".into(),
@@ -739,6 +766,52 @@ mod tests {
         let game = &load(&paths, &Settings::default())[0];
         assert_eq!(game.error.as_deref(), Some("offline"));
         assert!(!game.is_due());
+    }
+
+    #[test]
+    fn xdelta_sidecars_on_disk_are_tracked_as_current_builds() {
+        let paths = Paths::under(temp_dir("library-xdelta-sidecar"));
+        store(&paths, &[record("Win64", "1", "a", 10)]);
+        check_once(&paths, state("2", &[("11", "a2", &["windows"])]));
+        assert!(load(&paths, &Settings::default())[0].is_outdated());
+
+        // Write a .xdelta archive + sidecar on disk without touching releases/.
+        let output = Settings::default().output_dir(&paths);
+        let delta_stem = "Game.Build.1-to-2.Win64.public.xdelta";
+        fs::write(output.join(format!("{delta_stem}.7z")), b"patch").unwrap();
+        let manifest = crate::delta::DeltaManifest {
+            format_version: crate::delta::DELTA_FORMAT_VERSION,
+            app_id: "10".into(),
+            game_name: "Game".into(),
+            os: "Win64".into(),
+            branch: "public".into(),
+            from_build: "1".into(),
+            to_build: "2".into(),
+            from_archive: "Game.Build.1.Win64.public".into(),
+            to_archive: "Game.Build.2.Win64.public".into(),
+            created_at: 20,
+            entries: vec![crate::delta::DeltaEntry {
+                path: "depotcache/11_a2.manifest".into(),
+                action: crate::delta::DeltaAction::Add,
+                old_sha256: None,
+                new_sha256: None,
+                old_size: None,
+                new_size: None,
+                patch_size: None,
+            }],
+            symlinks: Vec::new(),
+            unchanged_count: 1,
+            unchanged_bytes: 100,
+        };
+        crate::delta::write_sidecar(&output, delta_stem, &manifest).unwrap();
+
+        let games = load(&paths, &Settings::default());
+        assert_eq!(games.len(), 1);
+        let sys = &games[0].systems[0];
+        assert_eq!(sys.build_id, "2");
+        assert_eq!(sys.status, ArchiveStatus::Current);
+        assert_eq!(sys.delta_chain_len, 1);
+        assert_eq!(sys.base_build_id.as_deref(), Some("1"));
     }
 
     #[test]
